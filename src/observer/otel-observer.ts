@@ -81,6 +81,17 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
 
   return {
     onRunStart(ctx: RunContext): void {
+      // Reentrancy guard: if a previous run's spans are still open (onRunStart
+      // fired again without a matching onRunEnd), end them rather than leak
+      // them and mis-parent the new run's children.
+      if (stepSpan) {
+        stepSpan.end()
+        stepSpan = undefined
+      }
+      if (rootSpan) {
+        rootSpan.end()
+        rootSpan = undefined
+      }
       const builtIn: Attributes = {
         'gen_ai.agent.id':        ctx.agentId,
         'gen_ai.conversation.id': ctx.sessionId,
@@ -121,6 +132,17 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       const span = stepSpan
       stepSpan = undefined
       span.setStatus({ code: SpanStatusCode.ERROR, message: String(event.error) })
+      span.end()
+    },
+
+    onInterrupt(_ctx: StepContext, _event: { prompt: unknown; interruptId: string }): void {
+      // A run paused on an interrupt fires onRunEnd($interrupt) immediately after
+      // this, ending the root span. The in-flight step span never receives an
+      // onStepEnd, so end it here to avoid orphaning it (and leaking a child of
+      // an already-ended root span).
+      if (!stepSpan) return
+      const span = stepSpan
+      stepSpan = undefined
       span.end()
     },
 

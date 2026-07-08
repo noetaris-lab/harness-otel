@@ -123,7 +123,7 @@ describe('createOtelObserver', () => {
       )
     })
 
-    it('second onRunStart without intervening onRunEnd overwrites root span reference; old span is leaked', () => {
+    it('second onRunStart without intervening onRunEnd ends the previous root span instead of leaking it', () => {
       // arrange
       const span1 = makeMockSpan()
       const span2 = makeMockSpan()
@@ -134,12 +134,13 @@ describe('createOtelObserver', () => {
       // act
       observer.onRunStart!(makeRunContext({ agentId: 'a2', sessionId: 's2' }))
 
-      // assert
+      // assert — the reentrancy guard ends span1 rather than leaving it unreachable
       expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(span1.end).not.toHaveBeenCalled()
+      expect(span1.end).toHaveBeenCalledOnce()
       observer.onRunEnd!(makeRunContext({ agentId: 'a2', sessionId: 's2' }), { signal: 'done', durationMs: 10 })
       expect(span2.end).toHaveBeenCalledOnce()
-      expect(span1.end).not.toHaveBeenCalled()
+      // span1 is ended exactly once (by the guard) — not double-ended
+      expect(span1.end).toHaveBeenCalledOnce()
     })
 
     it('Observer is safely reusable across sequential runs after onRunEnd', () => {
@@ -263,6 +264,33 @@ describe('createOtelObserver', () => {
 
       // act / assert
       expect(() => observer.onStepError!(makeStepContext(), { error: new Error('e'), durationMs: 0 })).not.toThrow()
+    })
+
+    it('onInterrupt ends the in-flight step span so it is not orphaned when the run pauses', () => {
+      // arrange
+      const rootSpan = makeMockSpan()
+      const stepSpan = makeMockSpan()
+      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
+      const observer = createOtelObserver(mockTracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'ask' }))
+
+      // act — interrupt fires, then the run ends with signal $interrupt
+      observer.onInterrupt!(makeStepContext(), { prompt: { q: 'name?' }, interruptId: 'name-prompt' })
+      observer.onRunEnd!(makeRunContext(), { signal: '$interrupt', durationMs: 5 })
+
+      // assert — both step and root spans are ended, neither orphaned
+      expect(stepSpan.end).toHaveBeenCalledOnce()
+      expect(rootSpan.end).toHaveBeenCalledOnce()
+    })
+
+    it('onInterrupt is a no-op when no step span is active', () => {
+      // arrange
+      const mockTracer = makeMockTracer()
+      const observer = createOtelObserver(mockTracer)
+
+      // act / assert
+      expect(() => observer.onInterrupt!(makeStepContext(), { prompt: {}, interruptId: 'i' })).not.toThrow()
     })
 
   })
