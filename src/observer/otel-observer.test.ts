@@ -49,12 +49,22 @@ function makeMockMeterProvider(overrides: { tokenHistogram?: ReturnType<typeof m
   return { getMeter, _meter: meter, _tokenHistogram: tokenHistogram, _durationHistogram: durationHistogram }
 }
 
-function makeRunContext(overrides: { agentId?: string; sessionId?: string } = {}) {
-  return { agentId: overrides.agentId ?? 'agent-1', sessionId: overrides.sessionId ?? 'sess-1', runId: 'run-1' }
+function makeRunContext(overrides: { agentId?: string; sessionId?: string; branchPath?: readonly string[] } = {}) {
+  return {
+    agentId: overrides.agentId ?? 'agent-1',
+    sessionId: overrides.sessionId ?? 'sess-1',
+    runId: 'run-1',
+    ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
+  }
 }
 
-function makeStepContext(overrides: { stepName?: string } = {}) {
-  return { agentId: 'agent-1', sessionId: 'sess-1', stepName: overrides.stepName ?? 'step-1' }
+function makeStepContext(overrides: { stepName?: string; branchPath?: readonly string[] } = {}) {
+  return {
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    stepName: overrides.stepName ?? 'step-1',
+    ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
+  }
 }
 
 // ---- Tests ----
@@ -1424,6 +1434,188 @@ describe('createOtelObserver', () => {
       expect(mockMeter.createHistogram).toHaveBeenCalledTimes(2)
       expect(mockMeter.createHistogram).toHaveBeenCalledWith('gen_ai.client.token.usage', expect.objectContaining({ unit: '{token}' }))
       expect(mockMeter.createHistogram).toHaveBeenCalledWith('gen_ai.client.operation.duration', expect.objectContaining({ unit: 's' }))
+    })
+
+  })
+
+  // ---- Group: fork/branch — concurrent branchPath spans (Phase 9) ----
+
+  describe('fork/branch — concurrent branchPath spans', () => {
+
+    it('a branch onRunStart creates a "branch {name}" span as child of the current step span, without touching the real root span', () => {
+      // arrange
+      const rootSpan = makeMockSpan()
+      const forkStepSpan = makeMockSpan()
+      const creditBranchSpan = makeMockSpan()
+      const forkStepCtx = {} as Context // as: sentinel for trace.setSpan(_, forkStepSpan)
+      const mockTracer = makeMockTracer({
+        startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(forkStepSpan).mockReturnValueOnce(creditBranchSpan),
+      })
+      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === forkStepSpan ? forkStepCtx : ({} as Context))
+      const observer = createOtelObserver(mockTracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
+
+      // act — the fork's own step span is still open; branch "credit" starts its own nested run
+      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
+
+      // assert
+      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(
+        3,
+        'branch credit',
+        expect.objectContaining({ attributes: expect.objectContaining({ 'gen_ai.branch.name': 'credit', 'gen_ai.branch.path': ['credit'] }) }),
+        forkStepCtx,
+      )
+      expect(rootSpan.end).not.toHaveBeenCalled()
+      expect(forkStepSpan.end).not.toHaveBeenCalled()
+    })
+
+    it("two sibling branches' step spans do not clobber each other when interleaved", () => {
+      // arrange
+      const rootSpan = makeMockSpan()
+      const forkStepSpan = makeMockSpan()
+      const creditSpan = makeMockSpan()
+      const fraudSpan = makeMockSpan()
+      const creditStepSpan = makeMockSpan()
+      const fraudStepSpan = makeMockSpan()
+      const mockTracer = makeMockTracer({
+        startSpan: vi.fn()
+          .mockReturnValueOnce(rootSpan)
+          .mockReturnValueOnce(forkStepSpan)
+          .mockReturnValueOnce(creditSpan)
+          .mockReturnValueOnce(fraudSpan)
+          .mockReturnValueOnce(creditStepSpan)
+          .mockReturnValueOnce(fraudStepSpan),
+      })
+      const observer = createOtelObserver(mockTracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
+
+      // act — interleaved: credit starts, fraud starts, credit's step ends, fraud's step ends
+      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['fraud'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }))
+      observer.onStepEnd!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }), { durationMs: 5 })
+      observer.onStepEnd!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }), { durationMs: 5 })
+
+      // assert — each branch's own step span ended exactly once, no cross-contamination
+      expect(creditStepSpan.end).toHaveBeenCalledOnce()
+      expect(fraudStepSpan.end).toHaveBeenCalledOnce()
+      expect(creditSpan.end).not.toHaveBeenCalled()
+      expect(fraudSpan.end).not.toHaveBeenCalled()
+      expect(forkStepSpan.end).not.toHaveBeenCalled()
+    })
+
+    it("concurrent branches' llm.request/llm.response inference spans do not share a counter or cross-attach", () => {
+      // arrange — each branch's own onStepStart resets ITS OWN lineage's counter to 0, so both
+      // reach counter=1 independently; under the old single-shared-counter model these would
+      // collide (both keyed under the same "1"), causing the wrong span to close below.
+      const rootSpan = makeMockSpan()
+      const forkStepSpan = makeMockSpan()
+      const creditSpan = makeMockSpan()
+      const fraudSpan = makeMockSpan()
+      const creditStepSpan = makeMockSpan()
+      const fraudStepSpan = makeMockSpan()
+      const creditInferenceSpan = makeMockSpan()
+      const fraudInferenceSpan = makeMockSpan()
+      const mockTracer = makeMockTracer({
+        startSpan: vi.fn()
+          .mockReturnValueOnce(rootSpan)
+          .mockReturnValueOnce(forkStepSpan)
+          .mockReturnValueOnce(creditSpan)
+          .mockReturnValueOnce(fraudSpan)
+          .mockReturnValueOnce(creditStepSpan)
+          .mockReturnValueOnce(fraudStepSpan)
+          .mockReturnValueOnce(creditInferenceSpan)
+          .mockReturnValueOnce(fraudInferenceSpan),
+      })
+      const observer = createOtelObserver(mockTracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['fraud'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }))
+
+      // act — credit opens first, then fraud opens; but CREDIT's response arrives first — a
+      // non-LIFO-across-branches order that a single shared counter/stack would get wrong
+      // (it would close whichever span opened *last*, i.e. fraud's, not credit's).
+      observer.onEvent!(makeStepContext({ branchPath: ['credit'] }), 'llm.request', { modelId: 'm', providerName: 'p' })
+      observer.onEvent!(makeStepContext({ branchPath: ['fraud'] }), 'llm.request', { modelId: 'm', providerName: 'p' })
+      observer.onEvent!(makeStepContext({ branchPath: ['credit'] }), 'llm.response', { modelId: 'm', providerName: 'p' })
+
+      // assert
+      expect(creditInferenceSpan.end).toHaveBeenCalledOnce()
+      expect(fraudInferenceSpan.end).not.toHaveBeenCalled()
+    })
+
+    it("a branch's own onRunEnd ends only its own branch span and does not record the duration metric; the top-level onRunEnd still does", () => {
+      // arrange
+      const rootSpan = makeMockSpan()
+      const forkStepSpan = makeMockSpan()
+      const creditSpan = makeMockSpan()
+      const mockTracer = makeMockTracer({
+        startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(forkStepSpan).mockReturnValueOnce(creditSpan),
+      })
+      const durationHistogram = makeMockHistogram()
+      const meterProvider = makeMockMeterProvider({ durationHistogram })
+      const observer = createOtelObserver(mockTracer, { meterProvider: meterProvider as unknown as MeterProvider })
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
+
+      // act — branch settles first
+      observer.onRunEnd!(makeRunContext({ branchPath: ['credit'] }), { signal: 'done', durationMs: 5 })
+
+      // assert — branch span ended, no metric recorded yet, root/fork step untouched
+      expect(creditSpan.end).toHaveBeenCalledOnce()
+      expect(durationHistogram.record).not.toHaveBeenCalled()
+      expect(rootSpan.end).not.toHaveBeenCalled()
+      expect(forkStepSpan.end).not.toHaveBeenCalled()
+
+      // act — the real run ends afterwards
+      observer.onStepEnd!(makeStepContext({ stepName: 'review' }), { durationMs: 10 })
+      observer.onRunEnd!(makeRunContext(), { signal: 'done', durationMs: 20 })
+
+      // assert — only the top-level onRunEnd records the metric
+      expect(durationHistogram.record).toHaveBeenCalledOnce()
+      expect(durationHistogram.record).toHaveBeenCalledWith(0.02, { 'gen_ai.operation.name': 'invoke_agent' })
+    })
+
+    it('a nested branchPath (fork-in-branch) parents its span under the containing branch\'s current step span, not the root', () => {
+      // arrange — direct-call check of the recursive parenting mechanism itself, mirroring how
+      // Phase 4/7 verified branchPath threading generically rather than via a full nested-fork
+      // DSL integration (nested fork-in-branch stays untested/unoptimized for v1 — decision #13).
+      const rootSpan = makeMockSpan()
+      const outerBranchSpan = makeMockSpan()
+      const innerForkStepSpan = makeMockSpan()
+      const innerBranchSpan = makeMockSpan()
+      const innerForkStepCtx = {} as Context // as: sentinel for trace.setSpan(_, innerForkStepSpan)
+      const mockTracer = makeMockTracer({
+        startSpan: vi.fn()
+          .mockReturnValueOnce(rootSpan)
+          .mockReturnValueOnce(outerBranchSpan)
+          .mockReturnValueOnce(innerForkStepSpan)
+          .mockReturnValueOnce(innerBranchSpan),
+      })
+      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === innerForkStepSpan ? innerForkStepCtx : ({} as Context))
+      const observer = createOtelObserver(mockTracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onRunStart!(makeRunContext({ branchPath: ['outer'] }))
+      // the inner fork is itself a step inside "outer" — tagged with "outer"'s own branchPath
+      observer.onStepStart!(makeStepContext({ stepName: 'innerReview', branchPath: ['outer'] }))
+
+      // act
+      observer.onRunStart!(makeRunContext({ branchPath: ['outer', 'inner'] }))
+
+      // assert — parented under the inner fork's step span, not outerBranchSpan or rootSpan directly
+      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(
+        4,
+        'branch inner',
+        expect.objectContaining({ attributes: expect.objectContaining({ 'gen_ai.branch.name': 'inner', 'gen_ai.branch.path': ['outer', 'inner'] }) }),
+        innerForkStepCtx,
+      )
     })
 
   })

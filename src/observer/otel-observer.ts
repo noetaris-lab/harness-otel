@@ -57,12 +57,37 @@ type ToolResultShape  = { toolCallId?: unknown; error?: unknown; result?: unknow
  * - `gen_ai.client.token.usage` (histogram, `{token}`) — input/output tokens per inference call.
  * - `gen_ai.client.operation.duration` (histogram, `s`) — agent invocation duration.
  */
+/**
+ * Per-"lineage" span state. The top-level run is the lineage keyed `''`. A fork branch is
+ * its own nested runLoop call (see @noetaris/harness Phase 7) and gets its own lineage keyed
+ * by its branchPath, joined with `/` — so concurrent sibling branches never share mutable
+ * span/counter state. `span` is the lineage's own "run" span (the root span for `''`, a
+ * `branch {name}` span for any other lineage); `stepSpan` is whatever step is currently
+ * running inside that lineage.
+ */
+interface Lineage {
+  span: Span | undefined
+  stepSpan: Span | undefined
+  llmCallCounter: number
+  inferenceSpans: Map<number, Span>
+}
+
+function newLineage(): Lineage {
+  return { span: undefined, stepSpan: undefined, llmCallCounter: 0, inferenceSpans: new Map() }
+}
+
+function branchKey(branchPath: readonly string[] | undefined): string {
+  return branchPath !== undefined && branchPath.length > 0 ? branchPath.join('/') : ''
+}
+
+/** The lineage a new branch attaches to: its own containing branch (or the top level). */
+function parentKey(branchPath: readonly string[]): string {
+  return branchKey(branchPath.slice(0, -1))
+}
+
 export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions): Observer {
-  let rootSpan: Span | undefined
-  let stepSpan: Span | undefined
-  const toolSpans      = new Map<string, Span>()
-  const inferenceSpans = new Map<number, Span>()
-  let llmCallCounter   = 0
+  const lineages = new Map<string, Lineage>()
+  const toolSpans = new Map<string, Span>()
 
   let tokenHistogram:    Histogram | undefined
   let durationHistogram: Histogram | undefined
@@ -81,84 +106,124 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
 
   return {
     onRunStart(ctx: RunContext): void {
-      // Reentrancy guard: if a previous run's spans are still open (onRunStart
-      // fired again without a matching onRunEnd), end them rather than leak
-      // them and mis-parent the new run's children.
-      if (stepSpan) {
-        stepSpan.end()
-        stepSpan = undefined
+      const key = branchKey(ctx.branchPath)
+
+      if (key === '') {
+        // Reentrancy guard: if a previous run's spans are still open (onRunStart
+        // fired again without a matching onRunEnd), end them rather than leak
+        // them and mis-parent the new run's children. Also defensively clears any
+        // stray branch lineages — a fresh top-level run never legitimately has any.
+        for (const lineage of lineages.values()) {
+          lineage.stepSpan?.end()
+          lineage.span?.end()
+        }
+        lineages.clear()
+
+        const builtIn: Attributes = {
+          'gen_ai.agent.id':        ctx.agentId,
+          'gen_ai.conversation.id': ctx.sessionId,
+          'gen_ai.operation.name':  'invoke_agent',
+        }
+        const merged    = { ...options?.attributes, ...builtIn }
+        const parentCtx = options?.parentContext ?? context.active()
+        const rootSpan  = tracer.startSpan(`invoke_agent ${ctx.agentId}`, { attributes: merged }, parentCtx)
+        lineages.set('', { ...newLineage(), span: rootSpan })
+        return
       }
-      if (rootSpan) {
-        rootSpan.end()
-        rootSpan = undefined
+
+      // A fork branch: its own nested run, attached under its containing lineage's
+      // current step span (the fork node's own span) — never directly under the
+      // top-level root, so nested fork-in-branch parents correctly too.
+      const parent = lineages.get(parentKey(ctx.branchPath!))
+      const parentSpan = parent?.stepSpan ?? parent?.span
+      if (!parentSpan) {
+        lineages.set(key, newLineage())
+        return
       }
-      const builtIn: Attributes = {
-        'gen_ai.agent.id':        ctx.agentId,
-        'gen_ai.conversation.id': ctx.sessionId,
-        'gen_ai.operation.name':  'invoke_agent',
-      }
-      const merged    = { ...options?.attributes, ...builtIn }
-      const parentCtx = options?.parentContext ?? context.active()
-      rootSpan = tracer.startSpan(`invoke_agent ${ctx.agentId}`, { attributes: merged }, parentCtx)
+      const branchName = ctx.branchPath![ctx.branchPath!.length - 1]!
+      const childCtx = trace.setSpan(context.active(), parentSpan)
+      const branchSpan = tracer.startSpan(
+        `branch ${branchName}`,
+        { attributes: { 'gen_ai.branch.name': branchName, 'gen_ai.branch.path': [...ctx.branchPath!] } },
+        childCtx,
+      )
+      lineages.set(key, { ...newLineage(), span: branchSpan })
     },
 
-    onRunEnd(_ctx: RunContext, event: { signal: string; durationMs: number }): void {
-      if (!rootSpan) return
-      rootSpan.end()
-      rootSpan = undefined
-      durationHistogram?.record(event.durationMs / 1000, { 'gen_ai.operation.name': 'invoke_agent' })
+    onRunEnd(ctx: RunContext, event: { signal: string; durationMs: number }): void {
+      const key = branchKey(ctx.branchPath)
+      const lineage = lineages.get(key)
+      if (!lineage?.span) return
+      lineage.span.end()
+      lineages.delete(key)
+      // Only the real top-level run counts as an agent invocation for this metric — recording
+      // it per-branch too would conflate branch sub-runs with real invocations in aggregate.
+      if (key === '') {
+        durationHistogram?.record(event.durationMs / 1000, { 'gen_ai.operation.name': 'invoke_agent' })
+      }
     },
 
     onStepStart(ctx: StepContext): void {
-      llmCallCounter = 0  // unconditional reset — even when no root span is active
-      if (!rootSpan) return
-      const childCtx = trace.setSpan(context.active(), rootSpan)
-      stepSpan = tracer.startSpan(
+      const key = branchKey(ctx.branchPath)
+      let lineage = lineages.get(key)
+      if (!lineage) {
+        lineage = newLineage()
+        lineages.set(key, lineage)
+      }
+      lineage.llmCallCounter = 0  // unconditional reset, scoped to this lineage only
+      if (!lineage.span) return
+      const childCtx = trace.setSpan(context.active(), lineage.span)
+      lineage.stepSpan = tracer.startSpan(
         `harness.step ${ctx.stepName}`,
         { attributes: { 'gen_ai.step.name': ctx.stepName } },
         childCtx,
       )
     },
 
-    onStepEnd(_ctx: StepContext, _event: { durationMs: number }): void {
-      if (!stepSpan) return
-      const span = stepSpan
-      stepSpan = undefined
+    onStepEnd(ctx: StepContext, _event: { durationMs: number }): void {
+      const lineage = lineages.get(branchKey(ctx.branchPath))
+      if (!lineage?.stepSpan) return
+      const span = lineage.stepSpan
+      lineage.stepSpan = undefined
       span.end()
     },
 
-    onStepError(_ctx: StepContext, event: { error: unknown; durationMs: number }): void {
-      if (!stepSpan) return
-      const span = stepSpan
-      stepSpan = undefined
+    onStepError(ctx: StepContext, event: { error: unknown; durationMs: number }): void {
+      const lineage = lineages.get(branchKey(ctx.branchPath))
+      if (!lineage?.stepSpan) return
+      const span = lineage.stepSpan
+      lineage.stepSpan = undefined
       span.setStatus({ code: SpanStatusCode.ERROR, message: String(event.error) })
       span.end()
     },
 
-    onInterrupt(_ctx: StepContext, _event: { prompt: unknown; interruptId: string }): void {
+    onInterrupt(ctx: StepContext, _event: { prompt: unknown; interruptId: string }): void {
       // A run paused on an interrupt fires onRunEnd($interrupt) immediately after
-      // this, ending the root span. The in-flight step span never receives an
-      // onStepEnd, so end it here to avoid orphaning it (and leaking a child of
-      // an already-ended root span).
-      if (!stepSpan) return
-      const span = stepSpan
-      stepSpan = undefined
+      // this, ending this lineage's own span. The in-flight step span never receives
+      // an onStepEnd, so end it here to avoid orphaning it (and leaking a child of
+      // an already-ended span).
+      const lineage = lineages.get(branchKey(ctx.branchPath))
+      if (!lineage?.stepSpan) return
+      const span = lineage.stepSpan
+      lineage.stepSpan = undefined
       span.end()
     },
 
-    onEvent(_ctx: StepContext, type: string, payload: unknown): void {
+    onEvent(ctx: StepContext, type: string, payload: unknown): void {
+      const lineage = lineages.get(branchKey(ctx.branchPath))
+
       // ── "llm.request" — open inference span ──────────────────────────────────
       if (type === 'llm.request') {
         const shaped = payload as LLMRequestShape
         if (typeof shaped?.modelId !== 'string' || typeof shaped?.providerName !== 'string') return
 
-        const parentSpan = stepSpan ?? rootSpan
-        if (!parentSpan) return
+        const parentSpan = lineage?.stepSpan ?? lineage?.span
+        if (!parentSpan || !lineage) return
 
         const childCtx       = trace.setSpan(context.active(), parentSpan)
         const inferenceSpan  = tracer.startSpan(`chat ${shaped.modelId}`, { kind: SpanKind.INTERNAL }, childCtx)
-        llmCallCounter++
-        inferenceSpans.set(llmCallCounter, inferenceSpan)
+        lineage.llmCallCounter++
+        lineage.inferenceSpans.set(lineage.llmCallCounter, inferenceSpan)
 
         if (options?.captureInputs && shaped.messages !== undefined) {
           try {
@@ -180,14 +245,14 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
 
         if (typeof shaped?.modelId !== 'string' || typeof shaped?.providerName !== 'string') return
 
-        // LIFO lookup: retrieve the most-recently-opened inference span
-        let inferenceSpan: Span | undefined = inferenceSpans.get(llmCallCounter)
-        if (inferenceSpan) {
-          inferenceSpans.delete(llmCallCounter)
-          llmCallCounter--
+        // LIFO lookup within this lineage: retrieve the most-recently-opened inference span
+        let inferenceSpan: Span | undefined = lineage?.inferenceSpans.get(lineage.llmCallCounter)
+        if (inferenceSpan && lineage) {
+          lineage.inferenceSpans.delete(lineage.llmCallCounter)
+          lineage.llmCallCounter--
         } else {
           // legacy fallback — adapter did not emit "llm.request"
-          const parentSpan = stepSpan ?? rootSpan
+          const parentSpan = lineage?.stepSpan ?? lineage?.span
           if (!parentSpan) return
           const childCtx = trace.setSpan(context.active(), parentSpan)
           inferenceSpan = tracer.startSpan(`chat ${shaped.modelId}`, { kind: SpanKind.INTERNAL }, childCtx)
@@ -218,7 +283,7 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
         const shaped = payload as ToolCallShape
         if (typeof shaped?.toolName !== 'string' || typeof shaped?.toolCallId !== 'string') return
 
-        const parentSpan = stepSpan ?? rootSpan
+        const parentSpan = lineage?.stepSpan ?? lineage?.span
         if (!parentSpan) return
 
         const childCtx = trace.setSpan(context.active(), parentSpan)
@@ -260,7 +325,7 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       }
 
       // ── non-reserved event fallthrough ────────────────────────────────────────
-      const activeSpan = stepSpan ?? rootSpan
+      const activeSpan = lineage?.stepSpan ?? lineage?.span
       activeSpan?.addEvent(type)
     },
   }
