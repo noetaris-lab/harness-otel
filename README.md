@@ -122,6 +122,21 @@ execution-wrapping hook. Tracked in
 [noetaris-lab/harness#4](https://github.com/noetaris-lab/harness/issues/4);
 update this section when that issue is resolved.
 
+**A paused/resumed session produces one trace per run segment.** OTel context is
+in-memory and does not survive an interrupt, a process boundary, or the pause gap,
+so each `run()`/`resume()` starts a fresh root span (a new `trace_id`). This is the
+correct design — one continuous trace across an arbitrary pause would be an
+anti-pattern. The segments are already correlatable by the `gen_ai.conversation.id`
+(= session id) attribute stamped on every root span. Adding an explicit, clickable
+**span link** from each resume segment back to the previous one requires persisting
+the trace context into `StoredRun`, which the harness does not do today. Tracked in
+[noetaris-lab/harness#5](https://github.com/noetaris-lab/harness/issues/5).
+
+> When running multiple agent runs concurrently, give each run its own observer
+> instance (`createOtelObserver(...)` per run) — the observer's span-tracking state
+> is per-run mutable state and sharing one instance across concurrent runs corrupts
+> it. The `tracer` and `meterProvider` are safe to share.
+
 ## Related Packages
 
 - [`@noetaris/harness`](https://github.com/noetaris-lab/harness) — core execution engine
