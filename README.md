@@ -96,6 +96,32 @@ fresh root span.
 | `captureToolIO` | `boolean` | Serialise tool `input`/`result` into `gen_ai.tool.input`/`gen_ai.tool.output` span events. Default `false`. |
 | `maxContentLength` | `number` | Truncation limit for any captured content payload. Default `8192`. |
 
+## Limitations
+
+**Spans are not set as the active OTel context.** The observer establishes
+parent/child relationships by threading the parent explicitly
+(`tracer.startSpan(name, opts, parentContext)`) and tracking its own per-lineage
+span map. It does **not** wrap step execution in `context.with(...)`, so the
+harness spans never become the ambient active context.
+
+Consequences:
+
+- ✅ The span tree (`invoke_agent → harness.step → chat` / `execute_tool`,
+  including fork branches) is correct.
+- ❌ `trace.getActiveSpan()` from step code, a user logger, or a sibling
+  observer returns nothing from the harness spans.
+- ❌ Auto-instrumented libraries used inside a step/tool (e.g. an HTTP client)
+  do not nest under the harness spans — they look up their parent via
+  `context.active()` and end up orphaned.
+- ❌ Trace–log correlation via the standard active-span mechanism does not work
+  (no active span to read `trace_id`/`span_id` from).
+
+An `Observer` hook is a notification, not a wrapper around step execution, so the
+bridge cannot activate the context on its own — a fix requires a core-level
+execution-wrapping hook. Tracked in
+[noetaris-lab/harness#4](https://github.com/noetaris-lab/harness/issues/4);
+update this section when that issue is resolved.
+
 ## Related Packages
 
 - [`@noetaris/harness`](https://github.com/noetaris-lab/harness) — core execution engine
