@@ -24,17 +24,32 @@ Requires Node.js ≥ 22.
 
 ## Usage
 
+`createOtelObserver` returns a plain `Observer`. Pass it to a run through the
+reserved `observer` resource key — the second argument to `agent.run()`. There
+is no separate registration step.
+
 ```ts
 import { createOtelObserver } from '@noetaris/harness-otel'
 import { trace, metrics } from '@opentelemetry/api'
 
 const observer = createOtelObserver(
   trace.getTracer('my-agent'),
-  { meterProvider: metrics.getMeterProvider() },
+  { meterProvider: metrics.getMeterProvider() }, // omit to record spans only
 )
 
-h.observe(observer)
+// `observer` is a reserved resource key, alongside your LLM adapter and any
+// other run resources.
+await agent.run(
+  { input: 'Hello' },
+  { llm, observer },
+)
 ```
+
+`resume()` accepts the same `observer` key, so a resumed run is traced too.
+
+To send events to more than one `Observer` (e.g. OTel plus a custom logger),
+merge them with `composeObservers` from `@noetaris/harness` and pass the result
+as the single `observer` resource.
 
 ## API
 
@@ -47,21 +62,27 @@ after the GenAI semantic conventions.
 
 | Span | Kind | Opened on / closed on |
 |------|------|-----------------------|
-| `invoke_agent {agentId}` | root | one per `agent.run()`; carries `gen_ai.agent.id` and `gen_ai.conversation.id` |
+| `invoke_agent {agentId}` | root | one per top-level `agent.run()`; carries `gen_ai.agent.id`, `gen_ai.conversation.id`, `gen_ai.operation.name` |
+| `branch {branchName}` | child | one per fork branch; child of the fork's step span; carries `gen_ai.branch.name` and `gen_ai.branch.path` |
 | `harness.step {stepName}` | child | per step; carries `gen_ai.step.name` |
 | `chat {modelId}` | INTERNAL | opened on `"llm.request"`, closed on `"llm.response"`; carries model/provider/token attributes |
 | `execute_tool {toolName}` | INTERNAL | opened on `"tool.call"`, closed on `"tool.result"`; carries `gen_ai.tool.name` |
 
-A run paused on an interrupt closes its in-flight step and root spans (via
+Each fork branch is its own nested run, so it emits its own `onRunStart` /
+`onRunEnd` carrying a `branchPath`. The observer keeps per-branch span state keyed
+by that path, so concurrent sibling branches never share span/counter state and
+each branch's spans nest under the fork's step span rather than the root.
+
+A run paused on an interrupt closes its in-flight step and run spans (via
 `onInterrupt` + `onRunEnd`); the next `agent.run()` on the same observer starts a
 fresh root span.
 
 **Metrics** (requires `options.meterProvider`):
 
-| Metric | Instrument | Unit | Recorded from |
-|--------|-----------|------|---------------|
-| `gen_ai.client.token.usage` | histogram | `{token}` | input/output tokens on each `"llm.response"` |
-| `gen_ai.client.operation.duration` | histogram | `s` | agent invocation duration on `onRunEnd` |
+| Metric | Instrument | Unit | Recorded from | Attributes |
+|--------|-----------|------|---------------|------------|
+| `gen_ai.client.token.usage` | histogram | `{token}` | input/output tokens on each `"llm.response"`, in any lineage (top-level run or branch) | `gen_ai.token.type` = `input` \| `output` |
+| `gen_ai.client.operation.duration` | histogram | `s` | run duration on `onRunEnd`, top-level run only (branch sub-runs are excluded so they don't inflate the invocation count) | `gen_ai.operation.name` = `invoke_agent` |
 
 **Options:**
 
