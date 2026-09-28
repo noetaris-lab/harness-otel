@@ -48,8 +48,10 @@ await agent.run(
 `resume()` accepts the same `observer` key, so a resumed run is traced too.
 
 To send events to more than one `Observer` (e.g. OTel plus a custom logger),
-merge them with `composeObservers` from `@noetaris/harness` and pass the result
-as the single `observer` resource.
+merge them with `composeObservers([...])` from `@noetaris/harness` and pass the
+result as the single `observer` resource. `composeObservers` takes an array of
+observers plus an optional `onObserverError` sink, and isolates each observer so
+one that throws never starves the others or crashes the run.
 
 ## API
 
