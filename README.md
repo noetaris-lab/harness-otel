@@ -20,8 +20,9 @@ Peer dependencies:
 pnpm add @noetaris/harness @opentelemetry/api
 ```
 
-Requires `@noetaris/harness` 0.6.0 or later — the first release with the
-`onStepSettled` hook, which this bridge uses to end step spans.
+Requires `@noetaris/harness` 0.7.0 or later. It adds `Observer.wrap`, which the
+bridge uses to make spans the active context, and `runId` on every step context.
+(0.6.0 added `onStepSettled`, which ends step spans.)
 
 Requires Node.js ≥ 22.
 
@@ -56,6 +57,88 @@ result as the single `observer` resource. `composeObservers` takes an array of
 observers plus an optional `onObserverError` sink, and isolates each observer so
 one that throws never starves the others or crashes the run.
 
+## Active context
+
+While your code runs inside a harness span, that span is the active OpenTelemetry
+context, so anything that reads `context.active()` sees it:
+
+| Code running | Active span |
+|---|---|
+| a step's `run` function | `harness.step {stepName}` |
+| inside `runTool(...)` or `ctx.within('tool.call', { toolCallId }, ...)` | `execute_tool {toolName}` |
+| the request an LLM adapter sends to its provider | `chat {modelId}` |
+
+So auto-instrumented libraries (an HTTP client, a database driver) nest under those
+spans, `trace.getActiveSpan()` returns them, and a logger that stamps `trace_id` and
+`span_id` from the active span correlates with the trace. The bridge only activates
+spans that its hooks and events already opened; this path never starts or ends one.
+
+### Sub agents
+
+An agent started from a step or a tool nests under the span that is active there.
+Pass it the same observer:
+
+```ts
+const observer = createOtelObserver(trace.getTracer('my-agent'))
+
+// a step of the calling agent
+run: async () => {
+  await Promise.all([
+    researcher.run({}, { observer }),
+    reviewer.run({}, { observer }),
+  ])
+  return { done: true }
+},
+```
+
+```
+invoke_agent main
+└─ harness.step work
+   ├─ invoke_agent researcher
+   │  └─ harness.step run
+   └─ invoke_agent reviewer
+      └─ harness.step run
+```
+
+- Pass the observer to the sub agent's `run()`, and do not set `parentContext` on
+  it. `parentContext` fixes the parent of every top-level run the observer sees, sub
+  agents included, so they would stop nesting under the caller.
+- One observer instance serves the caller and its sub agents at once, including
+  sub agents running in parallel: span state is kept per run, so each run keeps its
+  own tree and starting a sub agent never ends the caller's spans.
+- After a resume, a sub agent started from the replayed step nests under the resumed
+  run's step span.
+
+### Tools
+
+Report a tool call with `runTool` from
+[`@noetaris/harness-types`](https://github.com/noetaris-lab/harness-types). It emits
+`"tool.call"`, runs the tool with the `execute_tool` span active, then emits
+`"tool.result"`:
+
+```ts
+import { runTool } from '@noetaris/harness-types'
+
+run: async (_state, ctx) => {
+  const outputs = await Promise.all(
+    toolCalls.map(call => runTool(ctx, call, () => toolImpls[call.name](call.input))),
+  )
+  return { outputs }
+},
+```
+
+```
+invoke_agent main
+└─ harness.step act
+   └─ execute_tool delegate
+      └─ invoke_agent researcher      ← a sub agent called by the `delegate` tool
+         └─ harness.step run
+```
+
+A tool that throws ends its span with ERROR status, and the error is rethrown to
+your code. Emitting `"tool.call"` and `"tool.result"` by hand with `ctx.emit()` still
+creates the span, but the span is not active while the tool runs.
+
 ## API
 
 ### `createOtelObserver(tracer, options?)`
@@ -82,7 +165,9 @@ Every step span ends on `onStepSettled`, which core fires once per step on every
 path — including a fork node that pauses on an interrupt, is stopped, or fails. So
 the fork's `harness.step` span is always exported, and its branch spans always have
 an exported parent. As a safety net, `onRunEnd` also ends any step span still open
-before ending the run's own span. The next `agent.run()` on the same observer
+before ending the run's own span. A run that ends with an error — a graph-definition
+error or a callback that throws — still ends its spans: `onRunEnd` fires with
+`'$error'` before the run rejects. The next `agent.run()` on the same observer
 starts a fresh root span.
 
 **Metrics** (requires `options.meterProvider`):
@@ -96,39 +181,29 @@ starts a fresh root span.
 
 | Option | Type | Description |
 |--------|------|-------------|
-| `parentContext` | `Context` | OTel context for the root span. Defaults to `context.active()`. |
+| `parentContext` | `Context` | OTel context for the root span. Defaults to `context.active()`. Applies to every top-level run this observer sees, including sub agents that share it. |
 | `meterProvider` | `MeterProvider` | Enables metrics. Omit to skip metric recording. |
 | `attributes` | `Attributes` | Extra attributes merged onto the root span (built-in attributes win on conflict). |
-| `captureInputs` | `boolean` | Serialise request `messages` into a `gen_ai.content.prompt` span event. Default `false`. |
-| `captureOutputs` | `boolean` | Serialise response `output` into a `gen_ai.content.completion` span event. Default `false`. |
-| `captureToolIO` | `boolean` | Serialise tool `input`/`result` into `gen_ai.tool.input`/`gen_ai.tool.output` span events. Default `false`. |
+| `captureInputs` | `boolean` | Serialise request `messages` into a `gen_ai.content.prompt` span event. Default `false`. Also needs the adapter's `captureIO` — see [Capturing content](#capturing-content). |
+| `captureOutputs` | `boolean` | Serialise response `output` into a `gen_ai.content.completion` span event. Default `false`. Also needs the adapter's `captureIO`. |
+| `captureToolIO` | `boolean` | Serialise tool `input`/`result` into `gen_ai.tool.input`/`gen_ai.tool.output` span events. Default `false`. Also needs `runTool`'s `captureIO`. |
 | `maxContentLength` | `number` | Truncation limit for any captured content payload. Default `8192`. |
 
+### Capturing content
+
+Prompts, completions and tool arguments can contain sensitive data, so content reaches
+a span only when **both** sides allow it: the code that produces it and this observer.
+
+| Content | Producer switch (default off) | Observer option (default off) | Span event |
+|---|---|---|---|
+| request `messages` | the adapter's `captureIO` option | `captureInputs` | `gen_ai.content.prompt` on `chat` |
+| response `output` | the adapter's `captureIO` option | `captureOutputs` | `gen_ai.content.completion` on `chat` |
+| tool `input` / `result` | `runTool`'s `captureIO` option | `captureToolIO` | `gen_ai.tool.input` / `gen_ai.tool.output` on `execute_tool` |
+
+If either switch is off, nothing is recorded. A tool's error is not gated: a failed
+tool always sets ERROR status.
+
 ## Limitations
-
-**Spans are not set as the active OTel context.** The observer establishes
-parent/child relationships by threading the parent explicitly
-(`tracer.startSpan(name, opts, parentContext)`) and tracking its own per-lineage
-span map. It does **not** wrap step execution in `context.with(...)`, so the
-harness spans never become the ambient active context.
-
-Consequences:
-
-- ✅ The span tree (`invoke_agent → harness.step → chat` / `execute_tool`,
-  including fork branches) is correct.
-- ❌ `trace.getActiveSpan()` from step code, a user logger, or a sibling
-  observer returns nothing from the harness spans.
-- ❌ Auto-instrumented libraries used inside a step/tool (e.g. an HTTP client)
-  do not nest under the harness spans — they look up their parent via
-  `context.active()` and end up orphaned.
-- ❌ Trace–log correlation via the standard active-span mechanism does not work
-  (no active span to read `trace_id`/`span_id` from).
-
-An `Observer` hook is a notification, not a wrapper around step execution, so the
-bridge cannot activate the context on its own — a fix requires a core-level
-execution-wrapping hook. Tracked in
-[noetaris-lab/harness#4](https://github.com/noetaris-lab/harness/issues/4);
-update this section when that issue is resolved.
 
 **A paused/resumed session produces one trace per run segment.** OTel context is
 in-memory and does not survive an interrupt, a process boundary, or the pause gap,
@@ -140,10 +215,10 @@ anti-pattern. The segments are already correlatable by the `gen_ai.conversation.
 the trace context into `StoredRun`, which the harness does not do today. Tracked in
 [noetaris-lab/harness#5](https://github.com/noetaris-lab/harness/issues/5).
 
-> When running multiple agent runs concurrently, give each run its own observer
-> instance (`createOtelObserver(...)` per run) — the observer's span-tracking state
-> is per-run mutable state and sharing one instance across concurrent runs corrupts
-> it. The `tracer` and `meterProvider` are safe to share.
+> One observer instance can serve concurrent runs and the sub agents they start: span
+> state is kept per run. Use a separate observer for a run only when it needs its own
+> options, such as a different `parentContext`. The `tracer` and `meterProvider` are
+> safe to share.
 
 ## Related Packages
 
