@@ -46,6 +46,7 @@
   "devDependencies": {
     "@noetaris/harness": "link:../core",
     "@opentelemetry/api": "^1.9.1",
+    "@opentelemetry/context-async-hooks": "^2.11.0",
     "@types/node": "^25.8.0",
     "tsup": "^8.5.1",
     "typescript": "^6.0.3",

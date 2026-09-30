@@ -11,22 +11,9 @@ import {
 } from '@opentelemetry/api'
 import type { StepSettledEvent } from '@noetaris/harness'
 import { createOtelObserver } from './otel-observer.js'
+import { makeMockSpan, makeRecordingTracer } from './test-helpers.js'
 
 // ---- Stub helpers ----
-
-function makeMockSpan(): Span {
-  return {
-    end: vi.fn(),
-    setStatus: vi.fn(),
-    addEvent: vi.fn(),
-    setAttribute: vi.fn(),
-    setAttributes: vi.fn(),
-    recordException: vi.fn(),
-    updateName: vi.fn(),
-    isRecording: vi.fn().mockReturnValue(true),
-    spanContext: vi.fn().mockReturnValue({}),
-  } as unknown as Span // as: partial stub — only the methods under test are implemented
-}
 
 function makeMockTracer(overrides: { startSpan?: ReturnType<typeof vi.fn> } = {}): Tracer {
   const startSpan = overrides.startSpan ?? vi.fn().mockReturnValue(makeMockSpan())
@@ -50,11 +37,11 @@ function makeMockMeterProvider(overrides: { tokenHistogram?: ReturnType<typeof m
   return { getMeter, _meter: meter, _tokenHistogram: tokenHistogram, _durationHistogram: durationHistogram }
 }
 
-function makeRunContext(overrides: { agentId?: string; sessionId?: string; branchPath?: readonly string[] } = {}) {
+function makeRunContext(overrides: { agentId?: string; sessionId?: string; runId?: string; branchPath?: readonly string[] } = {}) {
   return {
     agentId: overrides.agentId ?? 'agent-1',
     sessionId: overrides.sessionId ?? 'sess-1',
-    runId: 'run-1',
+    runId: overrides.runId ?? 'run-1',
     ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
   }
 }
@@ -64,10 +51,11 @@ function settled(outcome: StepSettledEvent['outcome'], extra: Partial<Omit<StepS
   return { outcome, durationMs: 1, next: { kind: 'step', name: 'next' }, ...extra }
 }
 
-function makeStepContext(overrides: { stepName?: string; branchPath?: readonly string[] } = {}) {
+function makeStepContext(overrides: { stepName?: string; runId?: string; branchPath?: readonly string[] } = {}) {
   return {
     agentId: 'agent-1',
     sessionId: 'sess-1',
+    runId: overrides.runId ?? 'run-1',
     stepName: overrides.stepName ?? 'step-1',
     ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
   }
@@ -1720,6 +1708,248 @@ describe('createOtelObserver', () => {
       )
     })
 
+  })
+
+  // ---- Lineages keyed by run: shared observers, restarts, pairing by callId ----
+
+  const llmRequest = (callId?: string) => ({ modelId: 'm', providerName: 'p', ...(callId !== undefined ? { callId } : {}) })
+  const llmResponse = (input: number, callId?: string) => ({
+    modelId: 'm', providerName: 'p', stopReason: 'end', tokens: { input, output: 1 }, ...(callId !== undefined ? { callId } : {}),
+  })
+
+  describe('lineages keyed by run', () => {
+
+    it('keeps two runs sharing one observer in separate trees', () => {
+      // arrange
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      const r1 = makeRunContext({ agentId: 'main', runId: 'R1' })
+      const r2 = makeRunContext({ agentId: 'sub', runId: 'R2' })
+      observer.onRunStart!(r1)
+      observer.onStepStart!(makeStepContext({ stepName: 's', runId: 'R1' }))
+
+      // act
+      observer.onRunStart!(r2)
+      observer.onStepStart!(makeStepContext({ stepName: 's', runId: 'R2' }))
+      observer.onStepSettled!(makeStepContext({ stepName: 's', runId: 'R2' }), settled('ok'))
+      observer.onRunEnd!(r2, { signal: 'done', durationMs: 1 })
+
+      // assert
+      expect(spanNamed('harness.step s', 1).end).toHaveBeenCalledOnce()
+      expect(spanNamed('invoke_agent sub').end).toHaveBeenCalledOnce()
+      expect(spanNamed('harness.step s', 0).end).not.toHaveBeenCalled()
+      expect(spanNamed('invoke_agent main').end).not.toHaveBeenCalled()
+      observer.onRunEnd!(r1, { signal: 'done', durationMs: 1 })
+      expect(spanNamed('invoke_agent main').end).toHaveBeenCalledOnce()
+    })
+
+    it('does not collide branch paths that join to the same string', () => {
+      // arrange — branch ['a'] holds a nested branch ['a','b']; its sibling is named 'a/b'
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'f' }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['a'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'g', branchPath: ['a'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['a', 'b'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['a/b'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'x', branchPath: ['a', 'b'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'y', branchPath: ['a/b'] }))
+
+      // act
+      observer.onStepSettled!(makeStepContext({ stepName: 'x', branchPath: ['a', 'b'] }), settled('ok'))
+
+      // assert
+      expect(spanNamed('harness.step x').end).toHaveBeenCalledOnce()
+      expect(spanNamed('harness.step y').end).not.toHaveBeenCalled()
+    })
+
+    it('keeps tool spans of two runs apart when they reuse a toolCallId', () => {
+      // arrange
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      for (const runId of ['R1', 'R2']) {
+        observer.onRunStart!(makeRunContext({ runId }))
+        observer.onStepStart!(makeStepContext({ runId }))
+        observer.onEvent!(makeStepContext({ runId }), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
+      }
+      const r1Tool = spanNamed('execute_tool search', 0)
+      const r2Tool = spanNamed('execute_tool search', 1)
+
+      // act
+      observer.onEvent!(makeStepContext({ runId: 'R2' }), 'tool.result', { toolCallId: 'tc-1' })
+
+      // assert
+      expect(r2Tool.end).toHaveBeenCalledOnce()
+      expect(r1Tool.end).not.toHaveBeenCalled()
+      observer.onEvent!(makeStepContext({ runId: 'R1' }), 'tool.result', { toolCallId: 'tc-1' })
+      expect(r1Tool.end).toHaveBeenCalledOnce()
+    })
+
+    it('restarting an open run ends that run\'s lineages only', () => {
+      // arrange
+      const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      const r1Step = makeStepContext({ stepName: 'work', runId: 'R1' })
+      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1' }))
+      observer.onStepStart!(r1Step)
+      observer.onEvent!(r1Step, 'tool.call', { toolName: 'search', toolCallId: 't1' })
+      observer.onEvent!(r1Step, 'llm.request', llmRequest('c1'))
+      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1', branchPath: ['x'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'bx', runId: 'R1', branchPath: ['x'] }))
+      observer.onRunStart!(makeRunContext({ agentId: 'other', runId: 'R2' }))
+      observer.onStepStart!(makeStepContext({ stepName: 'o', runId: 'R2' }))
+      const r1Spans = [
+        spanNamed('invoke_agent main'), spanNamed('harness.step work'), spanNamed('execute_tool search'),
+        spanNamed('chat m'), spanNamed('branch x'), spanNamed('harness.step bx'),
+      ]
+      const r2Spans = [spanNamed('invoke_agent other'), spanNamed('harness.step o')]
+      const startsBefore = startSpan.mock.calls.length
+
+      // act
+      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1' }))
+
+      // assert
+      for (const span of r1Spans) expect(span.end).toHaveBeenCalledOnce()
+      for (const span of r2Spans) expect(span.end).not.toHaveBeenCalled()
+      expect(startSpan.mock.calls.length).toBe(startsBefore + 1)
+      expect(startSpan.mock.calls.at(-1)![0]).toBe('invoke_agent main')
+    })
+
+    it('restarting an open branch ends that branch and its nested branches only', () => {
+      // arrange
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(makeStepContext({ stepName: 'f' }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['x'] }))
+      observer.onStepStart!(makeStepContext({ stepName: 'g', branchPath: ['x'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['x', 'y'] }))
+      observer.onRunStart!(makeRunContext({ branchPath: ['z'] }))
+
+      // act
+      observer.onRunStart!(makeRunContext({ branchPath: ['x'] }))
+
+      // assert
+      expect(spanNamed('branch x', 0).end).toHaveBeenCalledOnce()
+      expect(spanNamed('harness.step g').end).toHaveBeenCalledOnce()
+      expect(spanNamed('branch y').end).toHaveBeenCalledOnce()
+      expect(spanNamed('invoke_agent agent-1').end).not.toHaveBeenCalled()
+      expect(spanNamed('harness.step f').end).not.toHaveBeenCalled()
+      expect(spanNamed('branch z').end).not.toHaveBeenCalled()
+    })
+
+    it('does not isolate runs with an empty runId', () => {
+      // arrange
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      observer.onRunStart!(makeRunContext({ agentId: 'first', runId: '' }))
+
+      // act
+      observer.onRunStart!(makeRunContext({ agentId: 'second', runId: '' }))
+
+      // assert
+      expect(spanNamed('invoke_agent first').end).toHaveBeenCalledOnce()
+    })
+
+    it('onRunEnd ends tool and inference spans left open', () => {
+      // arrange
+      const { tracer, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      const step = makeStepContext()
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(step)
+      observer.onEvent!(step, 'tool.call', { toolName: 'search', toolCallId: 't1' })
+      observer.onEvent!(step, 'llm.request', llmRequest('c1'))
+      observer.onEvent!(step, 'llm.request', llmRequest())
+
+      // act
+      observer.onRunEnd!(makeRunContext(), { signal: '$error', durationMs: 1 })
+
+      // assert
+      expect(spanNamed('execute_tool search').end).toHaveBeenCalledOnce()
+      expect(spanNamed('chat m', 0).end).toHaveBeenCalledOnce()
+      expect(spanNamed('chat m', 1).end).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('inference pairing by callId', () => {
+
+    function openStep() {
+      const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+      const observer = createOtelObserver(tracer)
+      const step = makeStepContext()
+      observer.onRunStart!(makeRunContext())
+      observer.onStepStart!(step)
+      return { observer, step, startSpan, spanNamed }
+    }
+
+    it('pairs concurrent calls by callId regardless of completion order', () => {
+      // arrange
+      const { observer, step, spanNamed } = openStep()
+      observer.onEvent!(step, 'llm.request', llmRequest('c1'))
+      observer.onEvent!(step, 'llm.request', llmRequest('c2'))
+      const [span1, span2] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+
+      // act
+      observer.onEvent!(step, 'llm.response', llmResponse(10, 'c1'))
+      observer.onEvent!(step, 'llm.response', llmResponse(20, 'c2'))
+
+      // assert
+      expect(span1.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 10)
+      expect(span2.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 20)
+      expect(span1.end).toHaveBeenCalledOnce()
+      expect(span2.end).toHaveBeenCalledOnce()
+    })
+
+    it('still pairs LIFO without callId', () => {
+      // arrange
+      const { observer, step, spanNamed } = openStep()
+      observer.onEvent!(step, 'llm.request', llmRequest())
+      observer.onEvent!(step, 'llm.request', llmRequest())
+      const [first, second] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+
+      // act
+      observer.onEvent!(step, 'llm.response', llmResponse(10))
+
+      // assert
+      expect(second.end).toHaveBeenCalledOnce()
+      expect(first.end).not.toHaveBeenCalled()
+      observer.onEvent!(step, 'llm.response', llmResponse(20))
+      expect(first.end).toHaveBeenCalledOnce()
+    })
+
+    it('does not let a callId request disturb the LIFO counter', () => {
+      // arrange
+      const { observer, step, spanNamed } = openStep()
+      observer.onEvent!(step, 'llm.request', llmRequest())
+      observer.onEvent!(step, 'llm.request', llmRequest('b'))
+      const [a, b] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+
+      // act
+      observer.onEvent!(step, 'llm.response', llmResponse(10))
+
+      // assert
+      expect(a.end).toHaveBeenCalledOnce()
+      expect(b.end).not.toHaveBeenCalled()
+      observer.onEvent!(step, 'llm.response', llmResponse(20, 'b'))
+      expect(b.end).toHaveBeenCalledOnce()
+    })
+
+    it('falls back to a new span for a response whose callId has no open request', () => {
+      // arrange
+      const { observer, step, startSpan, spanNamed } = openStep()
+      const before = startSpan.mock.calls.length
+
+      // act
+      observer.onEvent!(step, 'llm.response', llmResponse(10, 'zz'))
+
+      // assert
+      expect(startSpan.mock.calls.length).toBe(before + 1)
+      const span = spanNamed('chat m')
+      expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 10)
+      expect(span.end).toHaveBeenCalledOnce()
+    })
   })
 
 })
