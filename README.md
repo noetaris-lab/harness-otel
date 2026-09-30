@@ -20,6 +20,9 @@ Peer dependencies:
 pnpm add @noetaris/harness @opentelemetry/api
 ```
 
+Requires `@noetaris/harness` 0.6.0 or later — the first release with the
+`onStepSettled` hook, which this bridge uses to end step spans.
+
 Requires Node.js ≥ 22.
 
 ## Usage
@@ -66,7 +69,7 @@ after the GenAI semantic conventions.
 |------|------|-----------------------|
 | `invoke_agent {agentId}` | root | one per top-level `agent.run()`; carries `gen_ai.agent.id`, `gen_ai.conversation.id`, `gen_ai.operation.name` |
 | `branch {branchName}` | child | one per fork branch; child of the fork's step span; carries `gen_ai.branch.name` and `gen_ai.branch.path` |
-| `harness.step {stepName}` | child | per step; carries `gen_ai.step.name` |
+| `harness.step {stepName}` | child | per step, including fork nodes; ended on `onStepSettled`, so it covers both `run` and `route`; carries `gen_ai.step.name` and `gen_ai.step.outcome` (`ok` \| `error` \| `interrupt` \| `stopped`); ERROR status when the outcome is `error` |
 | `chat {modelId}` | INTERNAL | opened on `"llm.request"`, closed on `"llm.response"`; carries model/provider/token attributes |
 | `execute_tool {toolName}` | INTERNAL | opened on `"tool.call"`, closed on `"tool.result"`; carries `gen_ai.tool.name` |
 
@@ -75,9 +78,12 @@ Each fork branch is its own nested run, so it emits its own `onRunStart` /
 by that path, so concurrent sibling branches never share span/counter state and
 each branch's spans nest under the fork's step span rather than the root.
 
-A run paused on an interrupt closes its in-flight step and run spans (via
-`onInterrupt` + `onRunEnd`); the next `agent.run()` on the same observer starts a
-fresh root span.
+Every step span ends on `onStepSettled`, which core fires once per step on every
+path — including a fork node that pauses on an interrupt, is stopped, or fails. So
+the fork's `harness.step` span is always exported, and its branch spans always have
+an exported parent. As a safety net, `onRunEnd` also ends any step span still open
+before ending the run's own span. The next `agent.run()` on the same observer
+starts a fresh root span.
 
 **Metrics** (requires `options.meterProvider`):
 
