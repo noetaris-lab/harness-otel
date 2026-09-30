@@ -1,6 +1,6 @@
 import type { Tracer, MeterProvider, Context, Attributes, Span, Histogram } from '@opentelemetry/api'
 import { SpanStatusCode, SpanKind, context, trace } from '@opentelemetry/api'
-import type { Observer, RunContext, StepContext } from '@noetaris/harness'
+import type { Observer, RunContext, StepContext, StepSettledEvent } from '@noetaris/harness'
 
 /**
  * Options for {@link createOtelObserver}.
@@ -154,6 +154,10 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       const key = branchKey(ctx.branchPath)
       const lineage = lineages.get(key)
       if (!lineage?.span) return
+      // Safety net: every step should have settled before its run ends. If one did not,
+      // end its span here rather than drop it open when the lineage is deleted.
+      lineage.stepSpan?.end()
+      lineage.stepSpan = undefined
       lineage.span.end()
       lineages.delete(key)
       // Only the real top-level run counts as an agent invocation for this metric — recording
@@ -180,32 +184,17 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       )
     },
 
-    onStepEnd(ctx: StepContext, _event: { durationMs: number }): void {
+    onStepSettled(ctx: StepContext, event: StepSettledEvent): void {
+      // The single place a step span ends — every path (ok, error, interrupt, a paused or
+      // failed fork, a route-only step) settles exactly once, and the span covers route().
       const lineage = lineages.get(branchKey(ctx.branchPath))
       if (!lineage?.stepSpan) return
       const span = lineage.stepSpan
       lineage.stepSpan = undefined
-      span.end()
-    },
-
-    onStepError(ctx: StepContext, event: { error: unknown; durationMs: number }): void {
-      const lineage = lineages.get(branchKey(ctx.branchPath))
-      if (!lineage?.stepSpan) return
-      const span = lineage.stepSpan
-      lineage.stepSpan = undefined
-      span.setStatus({ code: SpanStatusCode.ERROR, message: String(event.error) })
-      span.end()
-    },
-
-    onInterrupt(ctx: StepContext, _event: { prompt: unknown; interruptId: string }): void {
-      // A run paused on an interrupt fires onRunEnd($interrupt) immediately after
-      // this, ending this lineage's own span. The in-flight step span never receives
-      // an onStepEnd, so end it here to avoid orphaning it (and leaking a child of
-      // an already-ended span).
-      const lineage = lineages.get(branchKey(ctx.branchPath))
-      if (!lineage?.stepSpan) return
-      const span = lineage.stepSpan
-      lineage.stepSpan = undefined
+      span.setAttribute('gen_ai.step.outcome', event.outcome)
+      if (event.outcome === 'error') {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: String(event.error) })
+      }
       span.end()
     },
 
