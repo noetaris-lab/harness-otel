@@ -34,8 +34,9 @@ For `chat` and `execute_tool` spans and the GenAI metrics, add the extension:
 pnpm add @noetaris/harness-otel-genai
 ```
 
-Requires `@noetaris/harness` 0.8.0 or later: its `onRunEnd` carries the run's error. Requires
-Node.js ≥ 22.
+Requires `@noetaris/harness` 0.9.0 or later (its `onRunEnd` carries the run's error, and its
+`carry` hook and `RunContext.resumedFrom` / `branchedFrom` drive [links between runs](#links-between-runs)),
+`@opentelemetry/api` 1.1.0 or later, and Node.js ≥ 22.
 
 ## Usage
 
@@ -67,7 +68,7 @@ and isolates each observer so one that throws never starves the others or crashe
 
 | Span | Kind | Attributes |
 |------|------|------------|
-| `harness.run {agentId}` | INTERNAL, root | `harness.agent.id`, `harness.session.id`, `harness.run.id`; `harness.parent_run.id` and `harness.instance.id` when the run has them; at the end `harness.run.signal` |
+| `harness.run {agentId}` | INTERNAL, root | `harness.agent.id`, `harness.session.id`, `harness.run.id`; `harness.parent_run.id` and `harness.instance.id` when the run has them; `harness.resumed_from.run_id`, or `harness.branched_from.session_id` and `harness.branched_from.run_id`, when the run continues another (see [Links between runs](#links-between-runs)); at the end `harness.run.signal` |
 | `harness.branch {name}` | INTERNAL, under the fork's step span | `harness.branch.name`, `harness.branch.path`; at the end `harness.run.signal` |
 | `harness.step {stepName}` | INTERNAL, under its run or branch span | `harness.step.name`, `harness.step.outcome` (`ok` \| `error` \| `interrupt` \| `stopped`) |
 
@@ -90,6 +91,72 @@ always exported and its branch spans always have an exported parent. As a safety
 run also ends a step span that is still open. A run that rejects still ends its spans: `onRunEnd`
 fires before the rejection. If the same run starts again without ending (a restart), its old spans
 are ended first with `harness.run.signal = '$abandoned'`.
+
+## Links between runs
+
+A session that pauses and continues is several runs, and each run is its own trace. The root span
+of a run that continues another one gets a **span link** back to that run's root span:
+
+```
+session S1
+  trace T1                    trace T2                        trace T3
+  harness.run (#1)  <--link--  harness.run (#2)  <--link--  harness.run (#3)
+  paused: $interrupt            paused: $interrupt            done
+        ^
+        |  store.branch(S1, run #1)
+session S2
+  trace T4
+  harness.run (#1')  --link-->  #1
+```
+
+| The run is | Link type (`harness.link.type`) | Root span attributes |
+|---|---|---|
+| the next run on a session that paused — on an interrupt, a stop, or an error no `onError` step handled (via `agent.resume()`, `run.resume()`, or `agent.run()` on that session) | `resumed_from` | `harness.resumed_from.run_id` |
+| the first run of a session made by `store.branch()` | `branched_from` | `harness.branched_from.session_id`, `harness.branched_from.run_id` |
+
+The link points at the previous root span only — a third run links to the second, not the first.
+Fork branch spans never get a link. The linked context is marked remote.
+
+**How it works.** Right after a run starts, core asks the observer's `carry` hook for a string map
+to keep. This observer returns the root span's context as W3C `traceparent` (and `tracestate` when
+there is one). Core saves it on the run's record (`StoredRun.carrier`) and hands it back as
+`RunContext.resumedFrom.carrier` (or `branchedFrom.carrier`) to the run that continues it. The
+format is written and read only by this package, so it does not depend on the propagator your app
+configures.
+
+**When there is no link.** The attributes are still set, so the runs stay correlated, but there is
+no link when:
+- the earlier run was not observed by this package (no observer, or only observers without `carry`);
+- its record has no carrier, or a malformed one (it is ignored; nothing is thrown or reported).
+
+A branched session created by a store version that did not record its source gets neither a link
+nor the `harness.branched_from.*` attributes.
+
+A run without a carrier is not skipped over: the next run gets no link rather than a link to an
+older run.
+
+### One trace across a pause (recipe)
+
+Links are the default because one trace across a pause is usually wrong: the root span of the
+first run has already ended, and a pause can last for days. If you still want the resumed run to be
+a child of the paused one, load the record, turn its carrier into a context, and give an observer
+built with that `parentContext` to **this resume only**:
+
+```ts
+import { ROOT_CONTEXT, propagation } from '@opentelemetry/api'
+
+const paused = await store.load(agent.id, sessionId)
+const parentContext = propagation.extract(ROOT_CONTEXT, paused?.carrier ?? {})
+
+await agent.resume(answer, sessionId, interruptId, {
+  observer: createOtelObserver(tracer, { parentContext }),
+})
+```
+
+`propagation.extract` needs the W3C propagator, which `NodeSDK` and `provider.register()` install
+by default. The resumed root span then shares the paused run's trace, is a child of its root span,
+and still has its `resumed_from` link. Don't pass this observer to other runs: `parentContext`
+applies to every top-level run the observer sees.
 
 ## Metric
 
@@ -202,7 +269,7 @@ choose its instrumentation scope.
 |--------|------|-------------|
 | `extensions` | `OtelExtension[]` | Extensions, driven in this order. See [Extensions](#extensions). |
 | `meterProvider` | `MeterProvider` | Enables metrics, for the bridge and its extensions. Omit to skip metric recording. |
-| `parentContext` | `Context` | OTel context for the root span. Defaults to `context.active()`. Applies to every top-level run this observer sees, including sub agents that share it. |
+| `parentContext` | `Context` | OTel context for the root span. Defaults to `context.active()`. Applies to every top-level run this observer sees, including sub agents that share it. See [One trace across a pause](#one-trace-across-a-pause-recipe). |
 | `attributes` | `Attributes` | Extra attributes merged onto the root span (built-in attributes win on conflict). |
 
 ## Extensions
@@ -283,14 +350,13 @@ to keep LLM and tool spans.
 
 ## Limitations
 
-**A paused/resumed session produces one trace per run segment.** OTel context is in-memory and does
-not survive an interrupt, a process boundary, or the pause gap, so each `run()`/`resume()` starts a
-fresh root span (a new `trace_id`). This is the correct design — one continuous trace across an
-arbitrary pause would be an anti-pattern. The segments are already correlatable by the
-`harness.session.id` attribute stamped on every root span (and `gen_ai.conversation.id` with
-`genai()`). Adding an explicit, clickable **span link** from each resume segment back to the
-previous one requires persisting the trace context into `StoredRun`, which the harness does not do
-today. Tracked in [noetaris-lab/harness#5](https://github.com/noetaris-lab/harness/issues/5).
+**A paused/resumed session produces one trace per run.** OTel context is in-memory and does not
+survive an interrupt, a process boundary, or the pause gap, so each run starts a fresh root span (a
+new `trace_id`). This is by design — one continuous trace across an arbitrary pause would be an
+anti-pattern. The runs are tied together by [span links](#links-between-runs) and by the
+`harness.session.id` attribute on every root span (and `gen_ai.conversation.id` with `genai()`). A
+link is missing when the earlier run left no usable carrier, or when a branch seed predates
+`branchedFrom`; for one trace instead, see the [recipe](#one-trace-across-a-pause-recipe).
 
 > One observer instance can serve concurrent runs and the sub agents they start: span state is kept
 > per run. Use a separate observer for a run only when it needs its own options, such as a different
