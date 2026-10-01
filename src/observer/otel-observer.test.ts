@@ -1,48 +1,31 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import {
-  type Span,
-  type Tracer,
-  type Context,
-  type MeterProvider,
-  SpanStatusCode,
-  SpanKind,
-  context,
-  trace,
-} from '@opentelemetry/api'
-import type { StepSettledEvent } from '@noetaris/harness'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { type Span, type Context, type MeterProvider, type Attributes, SpanStatusCode, SpanKind, ROOT_CONTEXT, context, trace } from '@opentelemetry/api'
+import type { StepSettledEvent, WrapScope } from '@noetaris/harness'
 import { createOtelObserver } from './otel-observer.js'
+import type { LineageInfo, OtelExtension, OtelExtensionHooks } from './extension.js'
+import { PACKAGE_VERSION } from './version.js'
 import { makeMockSpan, makeRecordingTracer } from './test-helpers.js'
 
-// ---- Stub helpers ----
+// ---- Context builders ----
 
-function makeMockTracer(overrides: { startSpan?: ReturnType<typeof vi.fn> } = {}): Tracer {
-  const startSpan = overrides.startSpan ?? vi.fn().mockReturnValue(makeMockSpan())
-  return { startSpan } as unknown as Tracer // as: partial stub — only startSpan is needed
-}
-
-function makeMockHistogram() {
-  return { record: vi.fn() }
-}
-
-function makeMockMeterProvider(overrides: { tokenHistogram?: ReturnType<typeof makeMockHistogram>; durationHistogram?: ReturnType<typeof makeMockHistogram> } = {}) {
-  const tokenHistogram = overrides.tokenHistogram ?? makeMockHistogram()
-  const durationHistogram = overrides.durationHistogram ?? makeMockHistogram()
-  const createHistogram = vi.fn().mockImplementation((name: string) => {
-    if (name === 'gen_ai.client.token.usage') return tokenHistogram
-    if (name === 'gen_ai.client.operation.duration') return durationHistogram
-    return makeMockHistogram()
-  })
-  const meter = { createHistogram }
-  const getMeter = vi.fn().mockReturnValue(meter)
-  return { getMeter, _meter: meter, _tokenHistogram: tokenHistogram, _durationHistogram: durationHistogram }
-}
-
-function makeRunContext(overrides: { agentId?: string; sessionId?: string; runId?: string; branchPath?: readonly string[] } = {}) {
+function runCtx(o: { agentId?: string; sessionId?: string; runId?: string; branchPath?: readonly string[]; parentRunId?: string; instanceId?: string } = {}) {
   return {
-    agentId: overrides.agentId ?? 'agent-1',
-    sessionId: overrides.sessionId ?? 'sess-1',
-    runId: overrides.runId ?? 'run-1',
-    ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
+    agentId: o.agentId ?? 'agent-1',
+    sessionId: o.sessionId ?? 'sess-1',
+    runId: o.runId ?? 'run-1',
+    ...(o.parentRunId !== undefined ? { parentRunId: o.parentRunId } : {}),
+    ...(o.instanceId !== undefined ? { instanceId: o.instanceId } : {}),
+    ...(o.branchPath !== undefined ? { branchPath: o.branchPath } : {}),
+  }
+}
+
+function stepCtx(o: { stepName?: string; runId?: string; branchPath?: readonly string[] } = {}) {
+  return {
+    agentId: 'agent-1',
+    sessionId: 'sess-1',
+    runId: o.runId ?? 'run-1',
+    stepName: o.stepName ?? 'step-1',
+    ...(o.branchPath !== undefined ? { branchPath: o.branchPath } : {}),
   }
 }
 
@@ -51,1905 +34,1026 @@ function settled(outcome: StepSettledEvent['outcome'], extra: Partial<Omit<StepS
   return { outcome, durationMs: 1, next: { kind: 'step', name: 'next' }, ...extra }
 }
 
-function makeStepContext(overrides: { stepName?: string; runId?: string; branchPath?: readonly string[] } = {}) {
-  return {
-    agentId: 'agent-1',
-    sessionId: 'sess-1',
-    runId: overrides.runId ?? 'run-1',
-    stepName: overrides.stepName ?? 'step-1',
-    ...(overrides.branchPath !== undefined ? { branchPath: overrides.branchPath } : {}),
-  }
+function makeMeterProvider() {
+  const histogram = { record: vi.fn() }
+  const createHistogram = vi.fn().mockReturnValue(histogram)
+  const getMeter = vi.fn().mockReturnValue({ createHistogram })
+  return { meterProvider: { getMeter } as unknown as MeterProvider, getMeter, createHistogram, histogram } // as: partial stub
 }
 
-// ---- Tests ----
-
-describe('createOtelObserver', () => {
-
-  beforeEach(() => {
-    vi.restoreAllMocks()
-  })
-
-  // ---- Group 1: Root span lifecycle (onRunStart) ----
-
-  describe('onRunStart', () => {
-
-    it('creates "invoke_agent {agentId}" span with built-in attributes using context.active() when no options', () => {
-      // arrange
-      const mockSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(mockSpan) })
-      const activeCtx = {} as Context // as: sentinel for identity check
-      vi.spyOn(context, 'active').mockReturnValue(activeCtx)
-      const observer = createOtelObserver(mockTracer)
-      const ctx = makeRunContext({ agentId: 'agent-1', sessionId: 'sess-abc' })
-
-      // act
-      observer.onRunStart!(ctx)
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledWith(
-        'invoke_agent agent-1',
-        { attributes: { 'gen_ai.agent.id': 'agent-1', 'gen_ai.conversation.id': 'sess-abc', 'gen_ai.operation.name': 'invoke_agent' } },
-        activeCtx,
-      )
-    })
-
-    it('uses explicit options.parentContext instead of context.active()', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const explicitCtx = {} as Context // as: sentinel for identity check
-      const observer = createOtelObserver(mockTracer, { parentContext: explicitCtx })
-      const ctx = makeRunContext({ agentId: 'agent-2', sessionId: 'sess-2' })
-      const activeCtx = { _isActiveCtx: 1 } as unknown as Context // distinct from explicitCtx so deep-equality check works
-      vi.spyOn(context, 'active').mockReturnValue(activeCtx)
-
-      // act
-      observer.onRunStart!(ctx)
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledWith(expect.any(String), expect.any(Object), explicitCtx)
-      expect(mockTracer.startSpan).not.toHaveBeenCalledWith(expect.any(String), expect.any(Object), activeCtx)
-    })
-
-    it('merges options.attributes with built-in attrs; built-in attrs win on conflict', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer, { attributes: { 'service.version': '1.2.3', 'gen_ai.agent.id': 'SHOULD_BE_OVERRIDDEN' } })
-      const ctx = makeRunContext({ agentId: 'real-agent', sessionId: 'sess-x' })
-
-      // act
-      observer.onRunStart!(ctx)
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledWith(
-        'invoke_agent real-agent',
-        expect.objectContaining({ attributes: { 'service.version': '1.2.3', 'gen_ai.agent.id': 'real-agent', 'gen_ai.conversation.id': 'sess-x', 'gen_ai.operation.name': 'invoke_agent' } }),
-        expect.anything(),
-      )
-    })
-
-    it('second onRunStart without intervening onRunEnd ends the previous root span instead of leaking it', () => {
-      // arrange
-      const span1 = makeMockSpan()
-      const span2 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(span1).mockReturnValueOnce(span2) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext({ agentId: 'a', sessionId: 's' }))
-
-      // act
-      observer.onRunStart!(makeRunContext({ agentId: 'a2', sessionId: 's2' }))
-
-      // assert — the reentrancy guard ends span1 rather than leaving it unreachable
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(span1.end).toHaveBeenCalledOnce()
-      observer.onRunEnd!(makeRunContext({ agentId: 'a2', sessionId: 's2' }), { signal: 'done', durationMs: 10 })
-      expect(span2.end).toHaveBeenCalledOnce()
-      // span1 is ended exactly once (by the guard) — not double-ended
-      expect(span1.end).toHaveBeenCalledOnce()
-    })
-
-    it('Observer is safely reusable across sequential runs after onRunEnd', () => {
-      // arrange
-      const span1 = makeMockSpan()
-      const span2 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(span1).mockReturnValueOnce(span2) })
-      const observer = createOtelObserver(mockTracer)
-      const ctx1 = makeRunContext({ agentId: 'a', sessionId: 's1' })
-      const ctx2 = makeRunContext({ agentId: 'a', sessionId: 's2' })
-
-      // act
-      observer.onRunStart!(ctx1)
-      observer.onRunEnd!(ctx1, { signal: 'done', durationMs: 100 })
-      observer.onRunStart!(ctx2)
-      observer.onRunEnd!(ctx2, { signal: 'done', durationMs: 200 })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(span1.end).toHaveBeenCalledOnce()
-      expect(span2.end).toHaveBeenCalledOnce()
-    })
-
-  })
-
-  // ---- Group 2: Step span lifecycle (onStepStart / onStepSettled) ----
-
-  describe('onStepStart', () => {
-
-    it('creates "harness.step {stepName}" span as child of root span and resets inference counter to 0', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const inferenceSpanPreStep = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const spanCtx = {} as Context // as: sentinel returned by trace.setSpan(_, rootSpan)
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(inferenceSpanPreStep).mockReturnValueOnce(stepSpan).mockReturnValue(makeMockSpan()) })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === rootSpan ? spanCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext({ agentId: 'a', sessionId: 's' }))
-      // advance counter to 1 before step start
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt', providerName: 'openai' })
-
-      // act
-      observer.onStepStart!(makeStepContext({ stepName: 'call-llm' }))
-
-      // assert — 3rd startSpan call is the step span
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(3, 'harness.step call-llm', { attributes: { 'gen_ai.step.name': 'call-llm' } }, spanCtx)
-      // counter was reset to 0 — next llm.request becomes 4th startSpan call
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt', providerName: 'openai' })
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(4)
-    })
-
-    it('does not create step span when no root span is active; counter still reset to 0', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer)
-      // pre-load counter via a prior run
-      observer.onRunStart!(makeRunContext({ agentId: 'a', sessionId: 's' })) // 1st startSpan
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' }) // 2nd startSpan; counter → 1
-      observer.onRunEnd!(makeRunContext({ agentId: 'a', sessionId: 's' }), { signal: 'done', durationMs: 10 }) // root span cleared
-
-      // act
-      observer.onStepStart!(makeStepContext({ stepName: 'step-2' }))
-
-      // assert — only root and inference from prior run; no step span
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      // counter reset to 0 — llm.request without root span is a no-op, startSpan count stays 2
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' })
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-    })
-
-    it('onStepSettled ends the step span, clears the reference, and records gen_ai.step.outcome=ok with no status', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'step-1' }))
-
-      // act
-      observer.onStepSettled!(makeStepContext(), settled('ok'))
-      observer.onStepSettled!(makeStepContext(), settled('ok'))
-
-      // assert — ended once; the second settle finds no span
-      expect(stepSpan.setAttribute).toHaveBeenCalledWith('gen_ai.step.outcome', 'ok')
-      expect(stepSpan.setStatus).not.toHaveBeenCalled()
-      expect(stepSpan.end).toHaveBeenCalledOnce()
-      expect(rootSpan.end).not.toHaveBeenCalled()
-    })
-
-    it('onStepSettled is a no-op when no step span is active', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act / assert
-      expect(() => observer.onStepSettled!(makeStepContext(), settled('ok'))).not.toThrow()
-      expect(rootSpan.end).not.toHaveBeenCalled()
-      expect(rootSpan.setAttribute).not.toHaveBeenCalled()
-      expect(rootSpan.setStatus).not.toHaveBeenCalled()
-    })
-
-    it('onStepSettled with outcome error sets ERROR status with the error text and ends the span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'step-err' }))
-
-      // act
-      observer.onStepSettled!(makeStepContext({ stepName: 'step-err' }), settled('error', { error: new Error('boom'), next: { kind: 'pause' } }))
-
-      // assert
-      expect(stepSpan.setAttribute).toHaveBeenCalledWith('gen_ai.step.outcome', 'error')
-      expect(stepSpan.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR, message: 'Error: boom' })
-      expect(stepSpan.end).toHaveBeenCalledOnce()
-      expect(rootSpan.end).not.toHaveBeenCalled()
-    })
-
-    it('onStepSettled with outcome interrupt or stopped records the outcome, sets no status, and ends the span', () => {
-      for (const outcome of ['interrupt', 'stopped'] as const) {
-        // arrange
-        const rootSpan = makeMockSpan()
-        const stepSpan = makeMockSpan()
-        const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-        const observer = createOtelObserver(mockTracer)
-        observer.onRunStart!(makeRunContext())
-        observer.onStepStart!(makeStepContext({ stepName: 'ask' }))
-
-        // act
-        observer.onStepSettled!(makeStepContext({ stepName: 'ask' }), settled(outcome, { next: { kind: 'pause' } }))
-
-        // assert
-        expect(stepSpan.setAttribute).toHaveBeenCalledWith('gen_ai.step.outcome', outcome)
-        expect(stepSpan.setStatus).not.toHaveBeenCalled()
-        expect(stepSpan.end).toHaveBeenCalledOnce()
-      }
-    })
-
-    it('a step span stays open through onStepEnd, onStepError and onInterrupt until onStepSettled', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act — the step-level hooks core still fires before settle
-      observer.onStepEnd?.(makeStepContext(), { durationMs: 1 })
-      observer.onStepError?.(makeStepContext(), { error: new Error('e'), durationMs: 1 })
-      observer.onInterrupt?.(makeStepContext(), { prompt: {}, interruptId: 'i' })
-
-      // assert — still open
-      expect(stepSpan.end).not.toHaveBeenCalled()
-
-      // act — settle closes it
-      observer.onStepSettled!(makeStepContext(), settled('ok'))
-
-      // assert
-      expect(stepSpan.end).toHaveBeenCalledOnce()
-    })
-
-    it('onRunEnd ends a still-open step span of its lineage before ending the lineage span (no onStepSettled)', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const branchSpan = makeMockSpan()
-      const branchStepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn()
-          .mockReturnValueOnce(rootSpan)
-          .mockReturnValueOnce(forkStepSpan)
-          .mockReturnValueOnce(branchSpan)
-          .mockReturnValueOnce(branchStepSpan),
-      })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }))
-
-      // act
-      observer.onRunEnd!(makeRunContext({ branchPath: ['credit'] }), { signal: '$interrupt', durationMs: 1 })
-      observer.onRunEnd!(makeRunContext(), { signal: '$interrupt', durationMs: 2 })
-
-      // assert — each step span ended once, before its own lineage span, with no status
-      const order = (s: Span) => (s.end as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
-      expect(branchStepSpan.end).toHaveBeenCalledOnce()
-      expect(forkStepSpan.end).toHaveBeenCalledOnce()
-      expect(order(branchStepSpan)).toBeLessThan(order(branchSpan))
-      expect(order(forkStepSpan)).toBeLessThan(order(rootSpan))
-      expect(branchStepSpan.setStatus).not.toHaveBeenCalled()
-      expect(forkStepSpan.setStatus).not.toHaveBeenCalled()
-    })
-
-    it('a fork paused on an interrupt: the fork step span ends on its onStepSettled, after its branch spans and before the root span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const s1Span = makeMockSpan()
-      const s1StepSpan = makeMockSpan()
-      const s2Span = makeMockSpan()
-      const s2StepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn()
-          .mockReturnValueOnce(rootSpan)
-          .mockReturnValueOnce(forkStepSpan)
-          .mockReturnValueOnce(s1Span)
-          .mockReturnValueOnce(s1StepSpan)
-          .mockReturnValueOnce(s2Span)
-          .mockReturnValueOnce(s2StepSpan),
-      })
-      const observer = createOtelObserver(mockTracer)
-
-      // act — the hook sequence core fires for a fork whose branch s1 interrupts and s2 completes
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'callSubs' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['s1'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'callSub1', branchPath: ['s1'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['s2'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'callSub2', branchPath: ['s2'] }))
-      observer.onStepEnd?.(makeStepContext({ stepName: 'callSub2', branchPath: ['s2'] }), { durationMs: 1 })
-      observer.onStepSettled!(makeStepContext({ stepName: 'callSub2', branchPath: ['s2'] }), settled('ok', { next: { kind: 'end' } }))
-      observer.onRunEnd!(makeRunContext({ branchPath: ['s2'] }), { signal: 'ok', durationMs: 1 })
-      observer.onInterrupt?.(makeStepContext({ stepName: 'callSub1', branchPath: ['s1'] }), { prompt: 'q', interruptId: 'i' })
-      observer.onStepSettled!(makeStepContext({ stepName: 'callSub1', branchPath: ['s1'] }), settled('interrupt', { next: { kind: 'pause' } }))
-      observer.onRunEnd!(makeRunContext({ branchPath: ['s1'] }), { signal: '$interrupt', durationMs: 1 })
-      observer.onStepSettled!(makeStepContext({ stepName: 'callSubs' }), settled('interrupt', {
-        next: { kind: 'pause' },
-        fork: { branches: [{ name: 's1', status: 'paused', touchedKeys: [] }, { name: 's2', status: 'done', touchedKeys: [] }] },
-      }))
-      observer.onRunEnd!(makeRunContext(), { signal: '$interrupt', durationMs: 3 })
-
-      // assert
-      const order = (s: Span) => (s.end as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
-      expect(forkStepSpan.end).toHaveBeenCalledOnce()
-      expect(forkStepSpan.setAttribute).toHaveBeenCalledWith('gen_ai.step.outcome', 'interrupt')
-      expect(order(forkStepSpan)).toBeGreaterThan(order(s1Span))
-      expect(order(forkStepSpan)).toBeGreaterThan(order(s2Span))
-      expect(order(forkStepSpan)).toBeLessThan(order(rootSpan))
-    })
-
-  })
-
-  // ---- Group 3: Run end and duration metric (onRunEnd) ----
-
-  describe('onRunEnd', () => {
-
-    it('ends root span and records duration histogram in seconds', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(rootSpan) })
-      const durationHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ durationHistogram })
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext({ agentId: 'a', sessionId: 's' }))
-
-      // act
-      observer.onRunEnd!(makeRunContext({ agentId: 'a', sessionId: 's' }), { signal: 'done', durationMs: 2500 })
-
-      // assert
-      expect(rootSpan.end).toHaveBeenCalledOnce()
-      expect(durationHistogram.record).toHaveBeenCalledWith(2.5, { 'gen_ai.operation.name': 'invoke_agent' })
-    })
-
-    it('onRunEnd with no root span is a no-op and records no histogram', () => {
-      // arrange
-      const durationHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ durationHistogram })
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-
-      // act / assert
-      expect(() => observer.onRunEnd!(makeRunContext(), { signal: 'done', durationMs: 100 })).not.toThrow()
-      expect(durationHistogram.record).not.toHaveBeenCalled()
-    })
-
-    it('onRunEnd without meterProvider ends span but does not record histogram', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(rootSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onRunEnd!(makeRunContext(), { signal: 'done', durationMs: 500 })
-
-      // assert
-      expect(rootSpan.end).toHaveBeenCalledOnce()
-    })
-
-  })
-
-  // ---- Group 4: Token histogram ("llm.response" metrics) ----
-
-  describe('onEvent — token histogram', () => {
-
-    it('records input and output token histogram when tokens present', () => {
-      // arrange
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      const ctx = makeStepContext()
-
-      // act
-      observer.onEvent!(ctx, 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 120, output: 45 } })
-
-      // assert
-      expect(tokenHistogram.record).toHaveBeenCalledWith(120, { 'gen_ai.token.type': 'input' })
-      expect(tokenHistogram.record).toHaveBeenCalledWith(45, { 'gen_ai.token.type': 'output' })
-      expect(tokenHistogram.record).toHaveBeenCalledTimes(2)
-    })
-
-    it('no histogram call when meterProvider is absent', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer)
-      const ctx = makeStepContext()
-
-      // act / assert
-      expect(() => observer.onEvent!(ctx, 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 50, output: 20 } })).not.toThrow()
-    })
-
-    it('no histogram call when tokens missing or non-numeric', () => {
-      // arrange
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p' })
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 'many', output: 'few' } })
-
-      // assert
-      expect(tokenHistogram.record).not.toHaveBeenCalled()
-    })
-
-  })
-
-  // ---- Group 5: Inference span timing ("llm.request" open) ----
-
-  describe('onEvent — "llm.request" opens inference span', () => {
-
-    it('opens INTERNAL inference span as child of step span; counter incremented; span NOT ended', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const stepCtx = {} as Context // as: sentinel from trace.setSpan(_, stepSpan)
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === stepSpan ? stepCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'step-1' }))
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(3, 'chat gpt-4o', expect.objectContaining({ kind: SpanKind.INTERNAL }), stepCtx)
-      expect(inferenceSpan.end).not.toHaveBeenCalled()
-    })
-
-    it('inference span parented to root span when no step span is active', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const rootCtx = {} as Context // as: sentinel from trace.setSpan(_, rootSpan)
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(inferenceSpan) })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === rootSpan ? rootCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'claude-3', providerName: 'anthropic' })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(2, 'chat claude-3', expect.any(Object), rootCtx)
-      expect(inferenceSpan.end).not.toHaveBeenCalled()
-    })
-
-    it('no inference span created when neither root nor step span is active', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // assert
-      expect(mockTracer.startSpan).not.toHaveBeenCalled()
-    })
-
-    it('"llm.request" with non-string modelId — no inference span created', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(rootSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 42, providerName: 'openai' })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(1)
-    })
-
-    it('"llm.request" with non-string providerName — no inference span created', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(rootSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: null })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(1)
-    })
-
-  })
-
-  // ---- Group 6: Inference input content capture (captureInputs) ----
-
-  describe('onEvent — captureInputs', () => {
-
-    it('captureInputs: true records "gen_ai.content.prompt" on inference span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      const messages = [{ role: 'user', content: 'hello' }]
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai', messages })
-
-      // assert
-      expect(inferenceSpan.addEvent).toHaveBeenCalledWith('gen_ai.content.prompt', { 'gen_ai.prompt': JSON.stringify(messages) })
-    })
-
-    it('captureInputs: false (default) — no addEvent called on inference span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai', messages: [{ role: 'user', content: 'secret' }] })
-
-      // assert
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureInputs: true with messages absent — no span event', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // assert
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-  })
-
-  // ---- Group 7: Inference span close ("llm.response") ----
-
-  describe('onEvent — "llm.response" closes inference span', () => {
-
-    it('normal path: retrieves inference span at counter, sets attributes, ends span, decrements counter', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'claude-3-5-haiku', providerName: 'anthropic' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'claude-3-5-haiku', providerName: 'anthropic', tokens: { input: 80, output: 30 }, stopReason: 'end_turn' })
-
-      // assert
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'claude-3-5-haiku')
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', 'anthropic')
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 80)
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.usage.output_tokens', 30)
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.response.finish_reasons', ['end_turn'])
-      expect(inferenceSpan.end).toHaveBeenCalledOnce()
-      expect(tokenHistogram.record).toHaveBeenCalledWith(80, { 'gen_ai.token.type': 'input' })
-      expect(tokenHistogram.record).toHaveBeenCalledWith(30, { 'gen_ai.token.type': 'output' })
-    })
-
-    it('legacy fallback: creates and immediately ends span when no matching inference span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const fallbackSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(fallbackSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // no "llm.request" emitted — counter stays at 0
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 10, output: 5 } })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(3)
-      expect(fallbackSpan.end).toHaveBeenCalledOnce()
-      expect(fallbackSpan.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'gpt-4o')
-    })
-
-    it('legacy fallback with no root or step span — no span created; tokens still recorded', () => {
-      // arrange
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 10, output: 5 } })
-
-      // assert
-      expect(mockTracer.startSpan).not.toHaveBeenCalled()
-      expect(tokenHistogram.record).toHaveBeenCalledWith(10, { 'gen_ai.token.type': 'input' })
-      expect(tokenHistogram.record).toHaveBeenCalledWith(5, { 'gen_ai.token.type': 'output' })
-    })
-
-    it('"llm.response" never routes payload to span.addEvent on step or root span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 } })
-
-      // assert
-      expect(stepSpan.addEvent).not.toHaveBeenCalled()
-      expect(rootSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('"llm.response" with non-string modelId — no span retrieved/created; tokens still recorded', () => {
-      // arrange
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 99, providerName: 'openai', tokens: { input: 10, output: 5 } })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(tokenHistogram.record).toHaveBeenCalledWith(10, { 'gen_ai.token.type': 'input' })
-      expect(tokenHistogram.record).toHaveBeenCalledWith(5, { 'gen_ai.token.type': 'output' })
-    })
-
-    it('"llm.response" with non-string providerName — no span; tokens still recorded', () => {
-      // arrange
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: undefined, tokens: { input: 7, output: 3 } })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(tokenHistogram.record).toHaveBeenCalledWith(7, { 'gen_ai.token.type': 'input' })
-      expect(tokenHistogram.record).toHaveBeenCalledWith(3, { 'gen_ai.token.type': 'output' })
-    })
-
-    it('valid model/provider but no tokens — span closed with model attrs only; no histogram', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const tokenHistogram = makeMockHistogram()
-      const mp = makeMockMeterProvider({ tokenHistogram })
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { meterProvider: mp as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // assert
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'gpt-4o')
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.provider.name', 'openai')
-      expect(inferenceSpan.setAttribute).not.toHaveBeenCalledWith('gen_ai.usage.input_tokens', expect.anything())
-      expect(inferenceSpan.end).toHaveBeenCalledOnce()
-      expect(tokenHistogram.record).not.toHaveBeenCalled()
-    })
-
-    it('stopReason absent — span closed without gen_ai.response.finish_reasons', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 5, output: 2 } })
-
-      // assert
-      expect(inferenceSpan.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'gpt-4o')
-      expect(inferenceSpan.setAttribute).not.toHaveBeenCalledWith('gen_ai.response.finish_reasons', expect.anything())
-      expect(inferenceSpan.end).toHaveBeenCalledOnce()
-    })
-
-  })
-
-  // ---- Group 8: Inference output content capture (captureOutputs) ----
-
-  describe('onEvent — captureOutputs', () => {
-
-    it('captureOutputs: true records "gen_ai.content.completion" on inference span before span.end()', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureOutputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-      const output = { text: 'hello world', toolCalls: [] }
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 5, output: 2 }, output })
-
-      // assert
-      expect(inferenceSpan.addEvent).toHaveBeenCalledWith('gen_ai.content.completion', { 'gen_ai.completion': JSON.stringify(output) })
-      expect((inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!).toBeLessThan(
-        (inferenceSpan.end as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
-      )
-    })
-
-    it('captureOutputs: false (default) — no addEvent on inference span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 1, output: 1 }, output: { text: 'secret' } })
-
-      // assert
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureOutputs: true with output absent — no span event', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureOutputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'gpt-4o', providerName: 'openai' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'gpt-4o', providerName: 'openai', tokens: { input: 1, output: 1 } })
-
-      // assert
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-  })
-
-  // ---- Group 9: Tool span lifecycle ("tool.call" / "tool.result") ----
-
-  describe('onEvent — tool spans', () => {
-
-    it('"tool.call" opens INTERNAL span as child of step span with correct attrs', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const stepCtx = {} as Context // as: sentinel
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === stepSpan ? stepCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(3, 'execute_tool search', { kind: SpanKind.INTERNAL, attributes: { 'gen_ai.tool.name': 'search', 'gen_ai.operation.name': 'execute_tool' } }, stepCtx)
-      expect(toolSpan.end).not.toHaveBeenCalled()
-    })
-
-    it('"tool.call" with no step span — tool span parented to root span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const rootCtx = {} as Context // as: sentinel
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(toolSpan) })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === rootSpan ? rootCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'calc', toolCallId: 'tc-2' })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(2, 'execute_tool calc', expect.any(Object), rootCtx)
-    })
-
-    it('"tool.result" without error — ends span, deletes map entry', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1' })
-
-      // assert
-      expect(toolSpan.end).toHaveBeenCalledOnce()
-      expect(toolSpan.setStatus).not.toHaveBeenCalled()
-    })
-
-    it('"tool.result" with error — sets ERROR status, ends span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-err' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-err', error: new Error('tool crashed') })
-
-      // assert
-      expect(toolSpan.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR, message: 'Error: tool crashed' })
-      expect(toolSpan.end).toHaveBeenCalledOnce()
-    })
-
-    it('"tool.call" with no root or step span — no span created', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // assert
-      expect(mockTracer.startSpan).not.toHaveBeenCalled()
-    })
-
-    it('"tool.result" for unknown toolCallId — no-op', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'unknown' })).not.toThrow()
-    })
-
-    it('duplicate "tool.call" same toolCallId — old span overwritten; subsequent "tool.result" closes new span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan1 = makeMockSpan()
-      const toolSpan2 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan1).mockReturnValueOnce(toolSpan2) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-dup' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-dup' })
-
-      // assert
-      expect(toolSpan1.end).not.toHaveBeenCalled()
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-dup' })
-      expect(toolSpan2.end).toHaveBeenCalledOnce()
-      expect(toolSpan1.end).not.toHaveBeenCalled()
-    })
-
-  })
-
-  // ---- Group 10: Tool IO content capture (captureToolIO) ----
-
-  describe('onEvent — captureToolIO', () => {
-
-    it('captureToolIO: true records "gen_ai.tool.input" on tool span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      const input = { query: 'latest news' }
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1', input })
-
-      // assert
-      expect(toolSpan.addEvent).toHaveBeenCalledWith('gen_ai.tool.input', { 'gen_ai.tool.input': JSON.stringify(input) })
-    })
-
-    it('captureToolIO: false (default) — no span event on "tool.call"', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1', input: { query: 'secret' } })
-
-      // assert
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureToolIO: true with input absent — no span event on "tool.call"', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // assert
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureToolIO: true records "gen_ai.tool.output" before span.end()', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-      const result = [{ title: 'result 1', url: 'http://...' }]
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1', result })
-
-      // assert
-      expect(toolSpan.addEvent).toHaveBeenCalledWith('gen_ai.tool.output', { 'gen_ai.tool.output': JSON.stringify(result) })
-      expect((toolSpan.addEvent as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!).toBeLessThan(
-        (toolSpan.end as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!
-      )
-    })
-
-    it('captureToolIO: false (default) — no span event on "tool.result"', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1', result: [{ item: 1 }] })
-
-      // assert
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureToolIO: true with result absent — no span event on "tool.result"', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1' })
-
-      // assert
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-  })
-
-  // ---- Group 11: Non-reserved event fallback ----
-
-  describe('onEvent — non-reserved event fallback', () => {
-
-    it('calls stepSpan.addEvent(type) when step span is active — payload not forwarded', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'custom.event', { someData: true })
-
-      // assert
-      expect(stepSpan.addEvent).toHaveBeenCalledWith('custom.event')
-      expect(rootSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('calls rootSpan.addEvent(type) when no step span active', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(rootSpan) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-
-      // act
-      observer.onEvent!(makeStepContext(), 'app.started', {})
-
-      // assert
-      expect(rootSpan.addEvent).toHaveBeenCalledWith('app.started')
-    })
-
-    it('non-reserved event with no spans active — no-op', () => {
-      // arrange
-      const mockTracer = makeMockTracer()
-      const observer = createOtelObserver(mockTracer)
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'some.event', {})).not.toThrow()
-    })
-
-  })
-
-  // ---- Group 12: Truncation guard ----
-
-  describe('truncation', () => {
-
-    it('string exactly at maxContentLength is returned unchanged', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const maxContentLength = 20
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true, maxContentLength })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // build messages such that JSON.stringify is exactly 20 chars
-      const messages = [{ r: 'u', c: 'hi' }] // JSON: '[{"r":"u","c":"hi"}]' = 20 chars
-      expect(JSON.stringify(messages).length).toBe(20)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages })
-
-      // assert
-      expect(inferenceSpan.addEvent).toHaveBeenCalledWith('gen_ai.content.prompt', { 'gen_ai.prompt': JSON.stringify(messages) })
-      const value = (inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.prompt']
-      expect(value.length).toBe(20)
-      expect(value.endsWith('…')).toBe(false)
-    })
-
-    it('string one character over maxContentLength — truncated to limit + "…"', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const maxContentLength = 20
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true, maxContentLength })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // build messages such that JSON.stringify is exactly 21 chars
-      const messages = [{ r: 'u', c: 'hi!' }] // JSON: '[{"r":"u","c":"hi!"}]' = 21 chars
-      expect(JSON.stringify(messages).length).toBe(21)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages })
-
-      // assert
-      const value = (inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.prompt']
-      expect(value.length).toBe(21)
-      expect(value.endsWith('…')).toBe(true)
-      expect(value.startsWith(JSON.stringify(messages).slice(0, 20))).toBe(true)
-    })
-
-    it('custom maxContentLength: 100 — 101-char string truncated correctly', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true, maxContentLength: 100 })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // build messages whose JSON.stringify is exactly 101 chars
-      const longStr = 'x'.repeat(97) // "x".repeat(97) wrapped in JSON: '["' + x*97 + '"]' = 101 chars
-      const messages = [longStr]
-      expect(JSON.stringify(messages).length).toBe(101)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages })
-
-      // assert
-      const value = (inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.prompt']
-      expect(value.length).toBe(101)
-      expect(value.endsWith('…')).toBe(true)
-    })
-
-    it('captureInputs: true, maxContentLength: 50 — "gen_ai.prompt" value is truncated', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true, maxContentLength: 50 })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // messages whose JSON.stringify is longer than 50 chars
-      const messages = [{ role: 'user', content: 'this is a long message that exceeds the limit for sure' }]
-      expect(JSON.stringify(messages).length).toBeGreaterThan(50)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages })
-
-      // assert
-      const value = (inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.prompt']
-      expect(value.length).toBe(51)
-      expect(value.endsWith('…')).toBe(true)
-    })
-
-    it('captureOutputs: true, maxContentLength: 50 — "gen_ai.completion" value is truncated', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureOutputs: true, maxContentLength: 50 })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' })
-      // output whose JSON.stringify is longer than 50 chars
-      const output = { text: 'this is a long output that definitely exceeds the limit' }
-      expect(JSON.stringify(output).length).toBeGreaterThan(50)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 }, output })
-
-      // assert
-      const value = (inferenceSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.completion']
-      expect(value.length).toBe(51)
-      expect(value.endsWith('…')).toBe(true)
-    })
-
-    it('captureToolIO: true, maxContentLength: 50 — "gen_ai.tool.input" value is truncated', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true, maxContentLength: 50 })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      // input whose JSON.stringify is longer than 50 chars
-      const input = { query: 'a very long search query that exceeds the limit for content' }
-      expect(JSON.stringify(input).length).toBeGreaterThan(50)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1', input })
-
-      // assert
-      const value = (toolSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.tool.input']
-      expect(value.length).toBe(51)
-      expect(value.endsWith('…')).toBe(true)
-    })
-
-    it('captureToolIO: true, maxContentLength: 50 — "gen_ai.tool.output" value is truncated', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true, maxContentLength: 50 })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-      // result whose JSON.stringify is longer than 50 chars
-      const result = [{ title: 'Some very long result title that exceeds the limit' }]
-      expect(JSON.stringify(result).length).toBeGreaterThan(50)
-
-      // act
-      observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1', result })
-
-      // assert
-      const value = (toolSpan.addEvent as ReturnType<typeof vi.fn>).mock.calls[0]![1]['gen_ai.tool.output']
-      expect(value.length).toBe(51)
-      expect(value.endsWith('…')).toBe(true)
-    })
-
-  })
-
-  // ---- Group 13: Per-step counter reset and LIFO inference matching ----
-
-  describe('per-step inference counter', () => {
-
-    it('counter resets to 0 on onStepStart after a multi-request step', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const step1Span = makeMockSpan()
-      const inf1 = makeMockSpan()
-      const step2Span = makeMockSpan()
-      const inf3 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(step1Span).mockReturnValueOnce(inf1).mockReturnValueOnce(step2Span).mockReturnValueOnce(inf3) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'step-1' }))
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' }) // counter → 1, stored at key 1
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 } }) // retrieves key 1 (inf1); counter → 0
-
-      // act
-      observer.onStepStart!(makeStepContext({ stepName: 'step-2' })) // counter reset to 0
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' }) // counter → 1, stored at key 1 (inf3)
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 } }) // retrieves key 1 (inf3)
-
-      // assert
-      expect(inf3.end).toHaveBeenCalledOnce()
-      expect(inf1.end).toHaveBeenCalledOnce()
-    })
-
-    it('two concurrent "llm.request" before responses — LIFO matching closes correct spans', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inf1 = makeMockSpan()
-      const inf2 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inf1).mockReturnValueOnce(inf2) })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'model-a', providerName: 'p' }) // counter → 1, key 1 = inf1
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'model-b', providerName: 'p' }) // counter → 2, key 2 = inf2
-
-      // act — responses in same order: LIFO means counter decrements from 2
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'model-b', providerName: 'p', tokens: { input: 1, output: 1 } }) // counter=2 → retrieves key 2 (inf2); counter → 1
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'model-a', providerName: 'p', tokens: { input: 1, output: 1 } }) // counter=1 → retrieves key 1 (inf1); counter → 0
-
-      // assert
-      expect(inf2.end).toHaveBeenCalledOnce()
-      expect(inf1.end).toHaveBeenCalledOnce()
-      expect(inf2.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'model-b')
-      expect(inf1.setAttribute).toHaveBeenCalledWith('gen_ai.request.model', 'model-a')
-    })
-
-  })
-
-  // ---- Group 14: JSON serialisation error handling ----
-
-  describe('JSON serialisation error handling', () => {
-
-    it('captureInputs: true, circular messages — no event, no throw', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureInputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      const circular: Record<string, unknown> = {}
-      circular.self = circular
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages: circular })).not.toThrow()
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureOutputs: true, circular output — no event, no throw; span still closed', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const inferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(inferenceSpan) })
-      const observer = createOtelObserver(mockTracer, { captureOutputs: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p' })
-      const circular: Record<string, unknown> = {}
-      circular.self = circular
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 }, output: circular })).not.toThrow()
-      expect(inferenceSpan.addEvent).not.toHaveBeenCalled()
-      expect(inferenceSpan.end).toHaveBeenCalledOnce()
-    })
-
-    it('captureToolIO: true, circular input on "tool.call" — no event, no throw', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      const circular: Record<string, unknown> = {}
-      circular.self = circular
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1', input: circular })).not.toThrow()
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-    })
-
-    it('captureToolIO: true, circular result on "tool.result" — no event, no throw; span still closed', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const stepSpan = makeMockSpan()
-      const toolSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(stepSpan).mockReturnValueOnce(toolSpan) })
-      const observer = createOtelObserver(mockTracer, { captureToolIO: true })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-      const circular: Record<string, unknown> = {}
-      circular.self = circular
-
-      // act / assert
-      expect(() => observer.onEvent!(makeStepContext(), 'tool.result', { toolCallId: 'tc-1', result: circular })).not.toThrow()
-      expect(toolSpan.addEvent).not.toHaveBeenCalled()
-      expect(toolSpan.end).toHaveBeenCalledOnce()
-    })
-
-  })
-
-  // ---- Group 15: Factory isolation and initialization ----
-
-  describe('factory isolation and initialization', () => {
-
-    it('two Observer instances from same factory have isolated closure state', () => {
-      // arrange
-      const span1 = makeMockSpan()
-      const span2 = makeMockSpan()
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValueOnce(span1).mockReturnValueOnce(span2) })
-      const obs1 = createOtelObserver(mockTracer)
-      const obs2 = createOtelObserver(mockTracer)
-      const ctx1 = makeRunContext({ agentId: 'agent-1', sessionId: 'sess-1' })
-      const ctx2 = makeRunContext({ agentId: 'agent-2', sessionId: 'sess-2' })
-
-      // act
-      obs1.onRunStart!(ctx1)
-      obs2.onRunStart!(ctx2)
-      obs1.onRunEnd!(ctx1, { signal: 'done', durationMs: 100 })
-      obs2.onRunEnd!(ctx2, { signal: 'done', durationMs: 200 })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenCalledTimes(2)
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(1, 'invoke_agent agent-1', expect.any(Object), expect.anything())
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(2, 'invoke_agent agent-2', expect.any(Object), expect.anything())
-      expect(span1.end).toHaveBeenCalledOnce()
-      expect(span2.end).toHaveBeenCalledOnce()
-    })
-
-    it('no-options Observer — no metrics, no content captured, spans use context.active()', () => {
-      // arrange
-      const mockTracer = makeMockTracer({ startSpan: vi.fn().mockReturnValue(makeMockSpan()) })
-      const activeCtx = {} as Context // as: sentinel
-      vi.spyOn(context, 'active').mockReturnValue(activeCtx)
-      vi.spyOn(trace, 'setSpan').mockReturnValue(activeCtx) // prevent real Context.setValue call on plain-object mock
-      const observer = createOtelObserver(mockTracer)
-
-      // act
-      observer.onRunStart!(makeRunContext({ agentId: 'a', sessionId: 's' }))
-      observer.onStepStart!(makeStepContext())
-      observer.onEvent!(makeStepContext(), 'llm.request', { modelId: 'm', providerName: 'p', messages: [{ role: 'user', content: 'hi' }] })
-      observer.onEvent!(makeStepContext(), 'llm.response', { modelId: 'm', providerName: 'p', tokens: { input: 1, output: 1 }, output: { text: 'ok' } })
-      observer.onStepSettled!(makeStepContext(), settled('ok'))
-      observer.onRunEnd!(makeRunContext(), { signal: 'done', durationMs: 500 })
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(1, expect.any(String), expect.any(Object), activeCtx)
-      const allSpans = (mockTracer.startSpan as ReturnType<typeof vi.fn>).mock.results
-      expect(allSpans.every((s: any) => (s.value.addEvent as ReturnType<typeof vi.fn>).mock.calls.length === 0)).toBe(true) // any: MockResult<any> is a union with optional `value`; narrowing here would add noise with no benefit
-    })
-
-    it('meterProvider provided — getMeter and both histograms created once at factory time', () => {
-      // arrange
-      const mockMeter = { createHistogram: vi.fn().mockReturnValue(makeMockHistogram()) }
-      const meterProvider = { getMeter: vi.fn().mockReturnValue(mockMeter) }
-      const mockTracer = makeMockTracer()
-
-      // act
-      createOtelObserver(mockTracer, { meterProvider: meterProvider as unknown as MeterProvider })
-
-      // assert
-      expect(meterProvider.getMeter).toHaveBeenCalledOnce()
-      expect(meterProvider.getMeter).toHaveBeenCalledWith('@noetaris/harness-otel', '0.1.0')
-      expect(mockMeter.createHistogram).toHaveBeenCalledTimes(2)
-      expect(mockMeter.createHistogram).toHaveBeenCalledWith('gen_ai.client.token.usage', expect.objectContaining({ unit: '{token}' }))
-      expect(mockMeter.createHistogram).toHaveBeenCalledWith('gen_ai.client.operation.duration', expect.objectContaining({ unit: 's' }))
-    })
-
-  })
-
-  // ---- Group: fork/branch — concurrent branchPath spans (Phase 9) ----
-
-  describe('fork/branch — concurrent branchPath spans', () => {
-
-    it('a branch onRunStart creates a "branch {name}" span as child of the current step span, without touching the real root span', () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const creditBranchSpan = makeMockSpan()
-      const forkStepCtx = {} as Context // as: sentinel for trace.setSpan(_, forkStepSpan)
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(forkStepSpan).mockReturnValueOnce(creditBranchSpan),
-      })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === forkStepSpan ? forkStepCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
-
-      // act — the fork's own step span is still open; branch "credit" starts its own nested run
-      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
-
-      // assert
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(
-        3,
-        'branch credit',
-        expect.objectContaining({ attributes: expect.objectContaining({ 'gen_ai.branch.name': 'credit', 'gen_ai.branch.path': ['credit'] }) }),
-        forkStepCtx,
-      )
-      expect(rootSpan.end).not.toHaveBeenCalled()
-      expect(forkStepSpan.end).not.toHaveBeenCalled()
-    })
-
-    it("two sibling branches' step spans do not clobber each other when interleaved", () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const creditSpan = makeMockSpan()
-      const fraudSpan = makeMockSpan()
-      const creditStepSpan = makeMockSpan()
-      const fraudStepSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn()
-          .mockReturnValueOnce(rootSpan)
-          .mockReturnValueOnce(forkStepSpan)
-          .mockReturnValueOnce(creditSpan)
-          .mockReturnValueOnce(fraudSpan)
-          .mockReturnValueOnce(creditStepSpan)
-          .mockReturnValueOnce(fraudStepSpan),
-      })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
-
-      // act — interleaved: credit starts, fraud starts, credit's step ends, fraud's step ends
-      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['fraud'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }))
-      observer.onStepSettled!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }), settled('ok'))
-      observer.onStepSettled!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }), settled('ok'))
-
-      // assert — each branch's own step span ended exactly once, no cross-contamination
-      expect(creditStepSpan.end).toHaveBeenCalledOnce()
-      expect(fraudStepSpan.end).toHaveBeenCalledOnce()
-      expect(creditSpan.end).not.toHaveBeenCalled()
-      expect(fraudSpan.end).not.toHaveBeenCalled()
-      expect(forkStepSpan.end).not.toHaveBeenCalled()
-    })
-
-    it("concurrent branches' llm.request/llm.response inference spans do not share a counter or cross-attach", () => {
-      // arrange — each branch's own onStepStart resets ITS OWN lineage's counter to 0, so both
-      // reach counter=1 independently; under the old single-shared-counter model these would
-      // collide (both keyed under the same "1"), causing the wrong span to close below.
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const creditSpan = makeMockSpan()
-      const fraudSpan = makeMockSpan()
-      const creditStepSpan = makeMockSpan()
-      const fraudStepSpan = makeMockSpan()
-      const creditInferenceSpan = makeMockSpan()
-      const fraudInferenceSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn()
-          .mockReturnValueOnce(rootSpan)
-          .mockReturnValueOnce(forkStepSpan)
-          .mockReturnValueOnce(creditSpan)
-          .mockReturnValueOnce(fraudSpan)
-          .mockReturnValueOnce(creditStepSpan)
-          .mockReturnValueOnce(fraudStepSpan)
-          .mockReturnValueOnce(creditInferenceSpan)
-          .mockReturnValueOnce(fraudInferenceSpan),
-      })
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['fraud'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'checkCredit', branchPath: ['credit'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'checkFraud', branchPath: ['fraud'] }))
-
-      // act — credit opens first, then fraud opens; but CREDIT's response arrives first — a
-      // non-LIFO-across-branches order that a single shared counter/stack would get wrong
-      // (it would close whichever span opened *last*, i.e. fraud's, not credit's).
-      observer.onEvent!(makeStepContext({ branchPath: ['credit'] }), 'llm.request', { modelId: 'm', providerName: 'p' })
-      observer.onEvent!(makeStepContext({ branchPath: ['fraud'] }), 'llm.request', { modelId: 'm', providerName: 'p' })
-      observer.onEvent!(makeStepContext({ branchPath: ['credit'] }), 'llm.response', { modelId: 'm', providerName: 'p' })
-
-      // assert
-      expect(creditInferenceSpan.end).toHaveBeenCalledOnce()
-      expect(fraudInferenceSpan.end).not.toHaveBeenCalled()
-    })
-
-    it("a branch's own onRunEnd ends only its own branch span and does not record the duration metric; the top-level onRunEnd still does", () => {
-      // arrange
-      const rootSpan = makeMockSpan()
-      const forkStepSpan = makeMockSpan()
-      const creditSpan = makeMockSpan()
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn().mockReturnValueOnce(rootSpan).mockReturnValueOnce(forkStepSpan).mockReturnValueOnce(creditSpan),
-      })
-      const durationHistogram = makeMockHistogram()
-      const meterProvider = makeMockMeterProvider({ durationHistogram })
-      const observer = createOtelObserver(mockTracer, { meterProvider: meterProvider as unknown as MeterProvider })
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'review' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['credit'] }))
-
-      // act — branch settles first
-      observer.onRunEnd!(makeRunContext({ branchPath: ['credit'] }), { signal: 'done', durationMs: 5 })
-
-      // assert — branch span ended, no metric recorded yet, root/fork step untouched
-      expect(creditSpan.end).toHaveBeenCalledOnce()
-      expect(durationHistogram.record).not.toHaveBeenCalled()
-      expect(rootSpan.end).not.toHaveBeenCalled()
-      expect(forkStepSpan.end).not.toHaveBeenCalled()
-
-      // act — the real run ends afterwards
-      observer.onStepSettled!(makeStepContext({ stepName: 'review' }), settled('ok'))
-      observer.onRunEnd!(makeRunContext(), { signal: 'done', durationMs: 20 })
-
-      // assert — only the top-level onRunEnd records the metric
-      expect(durationHistogram.record).toHaveBeenCalledOnce()
-      expect(durationHistogram.record).toHaveBeenCalledWith(0.02, { 'gen_ai.operation.name': 'invoke_agent' })
-    })
-
-    it('a nested branchPath (fork-in-branch) parents its span under the containing branch\'s current step span, not the root', () => {
-      // arrange — direct-call check of the recursive parenting mechanism itself, mirroring how
-      // Phase 4/7 verified branchPath threading generically rather than via a full nested-fork
-      // DSL integration (nested fork-in-branch stays untested/unoptimized for v1 — decision #13).
-      const rootSpan = makeMockSpan()
-      const outerBranchSpan = makeMockSpan()
-      const innerForkStepSpan = makeMockSpan()
-      const innerBranchSpan = makeMockSpan()
-      const innerForkStepCtx = {} as Context // as: sentinel for trace.setSpan(_, innerForkStepSpan)
-      const mockTracer = makeMockTracer({
-        startSpan: vi.fn()
-          .mockReturnValueOnce(rootSpan)
-          .mockReturnValueOnce(outerBranchSpan)
-          .mockReturnValueOnce(innerForkStepSpan)
-          .mockReturnValueOnce(innerBranchSpan),
-      })
-      vi.spyOn(trace, 'setSpan').mockImplementation((_ctx, span) => span === innerForkStepSpan ? innerForkStepCtx : ({} as Context))
-      const observer = createOtelObserver(mockTracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onRunStart!(makeRunContext({ branchPath: ['outer'] }))
-      // the inner fork is itself a step inside "outer" — tagged with "outer"'s own branchPath
-      observer.onStepStart!(makeStepContext({ stepName: 'innerReview', branchPath: ['outer'] }))
-
-      // act
-      observer.onRunStart!(makeRunContext({ branchPath: ['outer', 'inner'] }))
-
-      // assert — parented under the inner fork's step span, not outerBranchSpan or rootSpan directly
-      expect(mockTracer.startSpan).toHaveBeenNthCalledWith(
-        4,
-        'branch inner',
-        expect.objectContaining({ attributes: expect.objectContaining({ 'gen_ai.branch.name': 'inner', 'gen_ai.branch.path': ['outer', 'inner'] }) }),
-        innerForkStepCtx,
-      )
-    })
-
-  })
-
-  // ---- Lineages keyed by run: shared observers, restarts, pairing by callId ----
-
-  const llmRequest = (callId?: string) => ({ modelId: 'm', providerName: 'p', ...(callId !== undefined ? { callId } : {}) })
-  const llmResponse = (input: number, callId?: string) => ({
-    modelId: 'm', providerName: 'p', stopReason: 'end', tokens: { input, output: 1 }, ...(callId !== undefined ? { callId } : {}),
-  })
-
-  describe('lineages keyed by run', () => {
-
-    it('keeps two runs sharing one observer in separate trees', () => {
-      // arrange
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      const r1 = makeRunContext({ agentId: 'main', runId: 'R1' })
-      const r2 = makeRunContext({ agentId: 'sub', runId: 'R2' })
-      observer.onRunStart!(r1)
-      observer.onStepStart!(makeStepContext({ stepName: 's', runId: 'R1' }))
-
-      // act
-      observer.onRunStart!(r2)
-      observer.onStepStart!(makeStepContext({ stepName: 's', runId: 'R2' }))
-      observer.onStepSettled!(makeStepContext({ stepName: 's', runId: 'R2' }), settled('ok'))
-      observer.onRunEnd!(r2, { signal: 'done', durationMs: 1 })
-
-      // assert
-      expect(spanNamed('harness.step s', 1).end).toHaveBeenCalledOnce()
-      expect(spanNamed('invoke_agent sub').end).toHaveBeenCalledOnce()
-      expect(spanNamed('harness.step s', 0).end).not.toHaveBeenCalled()
-      expect(spanNamed('invoke_agent main').end).not.toHaveBeenCalled()
-      observer.onRunEnd!(r1, { signal: 'done', durationMs: 1 })
-      expect(spanNamed('invoke_agent main').end).toHaveBeenCalledOnce()
-    })
-
-    it('does not collide branch paths that join to the same string', () => {
-      // arrange — branch ['a'] holds a nested branch ['a','b']; its sibling is named 'a/b'
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'f' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['a'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'g', branchPath: ['a'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['a', 'b'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['a/b'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'x', branchPath: ['a', 'b'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'y', branchPath: ['a/b'] }))
-
-      // act
-      observer.onStepSettled!(makeStepContext({ stepName: 'x', branchPath: ['a', 'b'] }), settled('ok'))
-
-      // assert
-      expect(spanNamed('harness.step x').end).toHaveBeenCalledOnce()
-      expect(spanNamed('harness.step y').end).not.toHaveBeenCalled()
-    })
-
-    it('keeps tool spans of two runs apart when they reuse a toolCallId', () => {
-      // arrange
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      for (const runId of ['R1', 'R2']) {
-        observer.onRunStart!(makeRunContext({ runId }))
-        observer.onStepStart!(makeStepContext({ runId }))
-        observer.onEvent!(makeStepContext({ runId }), 'tool.call', { toolName: 'search', toolCallId: 'tc-1' })
-      }
-      const r1Tool = spanNamed('execute_tool search', 0)
-      const r2Tool = spanNamed('execute_tool search', 1)
-
-      // act
-      observer.onEvent!(makeStepContext({ runId: 'R2' }), 'tool.result', { toolCallId: 'tc-1' })
-
-      // assert
-      expect(r2Tool.end).toHaveBeenCalledOnce()
-      expect(r1Tool.end).not.toHaveBeenCalled()
-      observer.onEvent!(makeStepContext({ runId: 'R1' }), 'tool.result', { toolCallId: 'tc-1' })
-      expect(r1Tool.end).toHaveBeenCalledOnce()
-    })
-
-    it('restarting an open run ends that run\'s lineages only', () => {
-      // arrange
-      const { tracer, startSpan, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      const r1Step = makeStepContext({ stepName: 'work', runId: 'R1' })
-      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1' }))
-      observer.onStepStart!(r1Step)
-      observer.onEvent!(r1Step, 'tool.call', { toolName: 'search', toolCallId: 't1' })
-      observer.onEvent!(r1Step, 'llm.request', llmRequest('c1'))
-      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1', branchPath: ['x'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'bx', runId: 'R1', branchPath: ['x'] }))
-      observer.onRunStart!(makeRunContext({ agentId: 'other', runId: 'R2' }))
-      observer.onStepStart!(makeStepContext({ stepName: 'o', runId: 'R2' }))
-      const r1Spans = [
-        spanNamed('invoke_agent main'), spanNamed('harness.step work'), spanNamed('execute_tool search'),
-        spanNamed('chat m'), spanNamed('branch x'), spanNamed('harness.step bx'),
-      ]
-      const r2Spans = [spanNamed('invoke_agent other'), spanNamed('harness.step o')]
-      const startsBefore = startSpan.mock.calls.length
-
-      // act
-      observer.onRunStart!(makeRunContext({ agentId: 'main', runId: 'R1' }))
-
-      // assert
-      for (const span of r1Spans) expect(span.end).toHaveBeenCalledOnce()
-      for (const span of r2Spans) expect(span.end).not.toHaveBeenCalled()
-      expect(startSpan.mock.calls.length).toBe(startsBefore + 1)
-      expect(startSpan.mock.calls.at(-1)![0]).toBe('invoke_agent main')
-    })
-
-    it('restarting an open branch ends that branch and its nested branches only', () => {
-      // arrange
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(makeStepContext({ stepName: 'f' }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['x'] }))
-      observer.onStepStart!(makeStepContext({ stepName: 'g', branchPath: ['x'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['x', 'y'] }))
-      observer.onRunStart!(makeRunContext({ branchPath: ['z'] }))
-
-      // act
-      observer.onRunStart!(makeRunContext({ branchPath: ['x'] }))
-
-      // assert
-      expect(spanNamed('branch x', 0).end).toHaveBeenCalledOnce()
-      expect(spanNamed('harness.step g').end).toHaveBeenCalledOnce()
-      expect(spanNamed('branch y').end).toHaveBeenCalledOnce()
-      expect(spanNamed('invoke_agent agent-1').end).not.toHaveBeenCalled()
-      expect(spanNamed('harness.step f').end).not.toHaveBeenCalled()
-      expect(spanNamed('branch z').end).not.toHaveBeenCalled()
-    })
-
-    it('does not isolate runs with an empty runId', () => {
-      // arrange
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      observer.onRunStart!(makeRunContext({ agentId: 'first', runId: '' }))
-
-      // act
-      observer.onRunStart!(makeRunContext({ agentId: 'second', runId: '' }))
-
-      // assert
-      expect(spanNamed('invoke_agent first').end).toHaveBeenCalledOnce()
-    })
-
-    it('onRunEnd ends tool and inference spans left open', () => {
-      // arrange
-      const { tracer, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      const step = makeStepContext()
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(step)
-      observer.onEvent!(step, 'tool.call', { toolName: 'search', toolCallId: 't1' })
-      observer.onEvent!(step, 'llm.request', llmRequest('c1'))
-      observer.onEvent!(step, 'llm.request', llmRequest())
-
-      // act
-      observer.onRunEnd!(makeRunContext(), { signal: '$error', durationMs: 1 })
-
-      // assert
-      expect(spanNamed('execute_tool search').end).toHaveBeenCalledOnce()
-      expect(spanNamed('chat m', 0).end).toHaveBeenCalledOnce()
-      expect(spanNamed('chat m', 1).end).toHaveBeenCalledOnce()
-    })
-  })
-
-  describe('inference pairing by callId', () => {
-
-    function openStep() {
-      const { tracer, startSpan, spanNamed } = makeRecordingTracer()
-      const observer = createOtelObserver(tracer)
-      const step = makeStepContext()
-      observer.onRunStart!(makeRunContext())
-      observer.onStepStart!(step)
-      return { observer, step, startSpan, spanNamed }
+const ended = (span: Span) => vi.mocked(span.end).mock.calls.length
+const endOrder = (span: Span) => vi.mocked(span.end).mock.invocationCallOrder[0]!
+const parentSpanOf = (ctx: Context | undefined) => (ctx === undefined ? undefined : trace.getSpan(ctx))
+
+// ---- Fake extension ----
+
+interface FakeState {
+  ext: string
+  lineage: LineageInfo
+  events: string[]
+  own: number
+  rolledUp: number
+}
+
+type Hook = 'decorateRun' | 'createState' | 'onEvent' | 'scopeSpan' | 'onRunEnd'
+
+interface FakeOptions {
+  claims?: string[]
+  decorate?: { name?: string; attributes?: Attributes }
+  /** Throw this value from a hook; a function decides per call (e.g. per lineage). */
+  throwIn?: Partial<Record<Hook, unknown>>
+  throwWhen?: (hook: Hook, arg: unknown) => boolean
+  scope?: (scope: WrapScope) => Span | undefined
+}
+
+type LogEntry = [ext: string, hook: string, arg: unknown]
+
+/**
+ * An extension that logs every hook into `log` and keeps every state it created in `states`.
+ * Claimed events count into `own`; onRunEnd rolls `own + rolledUp` into the container's state.
+ */
+function fakeExtension(name: string, log: LogEntry[], o: FakeOptions = {}) {
+  const states: FakeState[] = []
+  const envs: unknown[] = []
+  const fails = (hook: Hook, arg: unknown) =>
+    o.throwIn !== undefined && hook in o.throwIn && (o.throwWhen === undefined || o.throwWhen(hook, arg))
+  const extension: OtelExtension = (env) => {
+    envs.push(env)
+    const hooks: OtelExtensionHooks<FakeState> = {
+      name,
+      claims: o.claims ?? [],
+      decorateRun(ctx) {
+        log.push([name, 'decorateRun', ctx])
+        if (fails('decorateRun', ctx)) throw o.throwIn!.decorateRun
+        return o.decorate ?? {}
+      },
+      createState(lineage) {
+        log.push([name, 'createState', lineage])
+        if (fails('createState', lineage)) throw o.throwIn!.createState
+        const state: FakeState = { ext: name, lineage, events: [], own: 0, rolledUp: 0 }
+        states.push(state)
+        return state
+      },
+      onEvent(e) {
+        log.push([name, 'onEvent', e])
+        e.state.events.push(e.type)
+        e.state.own++
+        if (fails('onEvent', e)) throw o.throwIn!.onEvent
+      },
+      scopeSpan(scope, state) {
+        log.push([name, 'scopeSpan', { scope, state }])
+        if (fails('scopeSpan', scope)) throw o.throwIn!.scopeSpan
+        return o.scope?.(scope)
+      },
+      onRunEnd(e) {
+        log.push([name, 'onRunEnd', { ...e, spanEndedBefore: e.span === undefined ? undefined : ended(e.span) }])
+        if (e.parent !== undefined) e.parent.rolledUp += e.state.own + e.state.rolledUp
+        if (fails('onRunEnd', e)) throw o.throwIn!.onRunEnd
+      },
     }
+    return hooks
+  }
+  return { extension, states, envs }
+}
 
-    it('pairs concurrent calls by callId regardless of completion order', () => {
-      // arrange
-      const { observer, step, spanNamed } = openStep()
-      observer.onEvent!(step, 'llm.request', llmRequest('c1'))
-      observer.onEvent!(step, 'llm.request', llmRequest('c2'))
-      const [span1, span2] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+const hooksOf = (log: LogEntry[], hook: string) => log.filter(([, h]) => h === hook)
+const runEndsOf = (log: LogEntry[], ext: string) =>
+  log.filter(([e, h]) => e === ext && h === 'onRunEnd').map(([, , a]) => a as Record<string, unknown>)
 
-      // act
-      observer.onEvent!(step, 'llm.response', llmResponse(10, 'c1'))
-      observer.onEvent!(step, 'llm.response', llmResponse(20, 'c2'))
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.useRealTimers()
+})
 
-      // assert
-      expect(span1.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 10)
-      expect(span2.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 20)
-      expect(span1.end).toHaveBeenCalledOnce()
-      expect(span2.end).toHaveBeenCalledOnce()
+// ---- Root span ----
+
+describe('root span', () => {
+
+  it('starts "harness.run {agentId}" as INTERNAL under the active context with exactly the harness attributes', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const activeCtx = { _active: 1 } as unknown as Context // as: sentinel for identity check
+    vi.spyOn(context, 'active').mockReturnValue(activeCtx)
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!(runCtx({ agentId: 'agent-1', sessionId: 'sess-abc', runId: 'R1' }))
+
+    expect(startSpan).toHaveBeenCalledWith(
+      'harness.run agent-1',
+      { kind: SpanKind.INTERNAL, attributes: { 'harness.agent.id': 'agent-1', 'harness.session.id': 'sess-abc', 'harness.run.id': 'R1' } },
+      activeCtx,
+    )
+  })
+
+  it('adds harness.parent_run.id and harness.instance.id only when the run has them', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!(runCtx({ runId: 'R1', parentRunId: 'P1', instanceId: 'I1' }))
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+
+    const attrs = (i: number) => (startSpan.mock.calls[i]![1] as { attributes: Attributes }).attributes
+    expect(attrs(0)).toMatchObject({ 'harness.parent_run.id': 'P1', 'harness.instance.id': 'I1' })
+    expect(attrs(1)).not.toHaveProperty('harness.parent_run.id')
+    expect(attrs(1)).not.toHaveProperty('harness.instance.id')
+  })
+
+  it('uses options.parentContext as the root parent', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const explicit = { _explicit: 1 } as unknown as Context // as: sentinel for identity check
+    const observer = createOtelObserver(tracer, { parentContext: explicit })
+
+    observer.onRunStart!(runCtx())
+
+    expect(startSpan.mock.calls[0]![2]).toBe(explicit)
+  })
+
+  it('merges options.attributes under the built-ins', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { attributes: { 'service.version': '1.2.3', 'harness.agent.id': 'OVERRIDDEN' } })
+
+    observer.onRunStart!(runCtx({ agentId: 'real' }))
+
+    expect((startSpan.mock.calls[0]![1] as { attributes: Attributes }).attributes).toMatchObject({ 'service.version': '1.2.3', 'harness.agent.id': 'real' })
+  })
+
+  it.each(['done', '$interrupt', '$stopped'])('records signal %s on the root and sets no status', (signal) => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onRunEnd!(runCtx(), { signal, durationMs: 1 })
+
+    const root = spanNamed('harness.run agent-1')
+    expect(root.setAttribute).toHaveBeenCalledWith('harness.run.signal', signal)
+    expect(root.setStatus).not.toHaveBeenCalled()
+    expect(root.end).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a TypeError', new TypeError('t'), 'TypeError'],
+    ['a plain Error', new Error('e'), 'Error'],
+    ['a string', 'boom', '_OTHER'],
+    ['undefined', undefined, '_OTHER'],
+    ['an anonymous Error subclass', new (class extends Error {})('anon'), '_OTHER'],
+  ])('marks the root ERROR with error.type when the run ends with %s', (_name, error, errorType) => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onRunEnd!(runCtx(), { signal: '$error', durationMs: 1, error })
+
+    const root = spanNamed('harness.run agent-1')
+    expect(root.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR, message: String(error) })
+    expect(root.setAttribute).toHaveBeenCalledWith('error.type', errorType)
+    expect(root.setAttribute).toHaveBeenCalledWith('harness.run.signal', '$error')
+  })
+
+  it('does not mark the root ERROR for a $error signal that carries no error', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onRunEnd!(runCtx(), { signal: '$error', durationMs: 1 })
+
+    const root = spanNamed('harness.run agent-1')
+    expect(root.setStatus).not.toHaveBeenCalled()
+    expect(root.setAttribute).not.toHaveBeenCalledWith('error.type', expect.anything())
+  })
+
+  it('is reusable across sequential runs after onRunEnd', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    observer.onRunStart!(runCtx())
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })
+    observer.onRunStart!(runCtx())
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })
+
+    expect(startSpan).toHaveBeenCalledTimes(2)
+    expect(spanNamed('harness.run agent-1', 0).end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.run agent-1', 1).end).toHaveBeenCalledOnce()
+    expect(runEndsOf(log, 'A').map(e => e.signal)).toEqual(['done', 'done'])
+  })
+})
+
+// ---- Step span ----
+
+describe('step span', () => {
+
+  it('opens "harness.step {name}" under the root with harness.step.name', () => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onStepStart!(stepCtx({ stepName: 'call-llm' }))
+
+    const call = startSpan.mock.calls[1]!
+    expect(call[0]).toBe('harness.step call-llm')
+    expect(call[1]).toEqual({ kind: SpanKind.INTERNAL, attributes: { 'harness.step.name': 'call-llm' } })
+    expect(parentSpanOf(call[2])).toBe(spanNamed('harness.run agent-1'))
+  })
+
+  it('settles ok: records the outcome, sets no status and ends the span once', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+
+    observer.onStepSettled!(stepCtx(), settled('ok'))
+    observer.onStepSettled!(stepCtx(), settled('ok'))
+
+    const step = spanNamed('harness.step step-1')
+    expect(step.setAttribute).toHaveBeenCalledWith('harness.step.outcome', 'ok')
+    expect(step.setStatus).not.toHaveBeenCalled()
+    expect(step.end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.run agent-1').end).not.toHaveBeenCalled()
+  })
+
+  it('settles error: ERROR status with the error text and error.type', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+
+    observer.onStepSettled!(stepCtx(), settled('error', { error: new RangeError('r'), next: { kind: 'pause' } }))
+
+    const step = spanNamed('harness.step step-1')
+    expect(step.setAttribute).toHaveBeenCalledWith('harness.step.outcome', 'error')
+    expect(step.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR, message: 'RangeError: r' })
+    expect(step.setAttribute).toHaveBeenCalledWith('error.type', 'RangeError')
+    expect(step.end).toHaveBeenCalledOnce()
+  })
+
+  it.each(['interrupt', 'stopped'] as const)('settles %s: records the outcome and sets no status', (outcome) => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+
+    observer.onStepSettled!(stepCtx(), settled(outcome, { next: { kind: 'pause' } }))
+
+    const step = spanNamed('harness.step step-1')
+    expect(step.setAttribute).toHaveBeenCalledWith('harness.step.outcome', outcome)
+    expect(step.setStatus).not.toHaveBeenCalled()
+    expect(step.end).toHaveBeenCalledOnce()
+  })
+
+  it('stays open through onStepEnd, onStepError and onInterrupt until onStepSettled', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+
+    observer.onStepEnd?.(stepCtx(), { durationMs: 1 })
+    observer.onStepError?.(stepCtx(), { error: new Error('e'), durationMs: 1 })
+    observer.onInterrupt?.(stepCtx(), { prompt: {}, interruptId: 'i' })
+    expect(spanNamed('harness.step step-1').end).not.toHaveBeenCalled()
+
+    observer.onStepSettled!(stepCtx(), settled('ok'))
+    expect(spanNamed('harness.step step-1').end).toHaveBeenCalledOnce()
+  })
+
+  it('onRunEnd ends a still-open step span of its lineage before the lineage span', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'checkCredit', branchPath: ['credit'] }))
+
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: '$interrupt', durationMs: 1 })
+    observer.onRunEnd!(runCtx(), { signal: '$interrupt', durationMs: 2 })
+
+    const branchStep = spanNamed('harness.step checkCredit')
+    const forkStep = spanNamed('harness.step review')
+    expect(branchStep.end).toHaveBeenCalledOnce()
+    expect(forkStep.end).toHaveBeenCalledOnce()
+    expect(endOrder(branchStep)).toBeLessThan(endOrder(spanNamed('harness.branch credit')))
+    expect(endOrder(forkStep)).toBeLessThan(endOrder(spanNamed('harness.run agent-1')))
+    expect(branchStep.setStatus).not.toHaveBeenCalled()
+  })
+
+  it('a fork paused on an interrupt: the fork step span ends after its branch spans and before the root', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'callSubs' }))
+    observer.onRunStart!(runCtx({ branchPath: ['s1'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'callSub1', branchPath: ['s1'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['s2'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'callSub2', branchPath: ['s2'] }))
+    observer.onStepSettled!(stepCtx({ stepName: 'callSub2', branchPath: ['s2'] }), settled('ok', { next: { kind: 'end' } }))
+    observer.onRunEnd!(runCtx({ branchPath: ['s2'] }), { signal: 'ok', durationMs: 1 })
+    observer.onStepSettled!(stepCtx({ stepName: 'callSub1', branchPath: ['s1'] }), settled('interrupt', { next: { kind: 'pause' } }))
+    observer.onRunEnd!(runCtx({ branchPath: ['s1'] }), { signal: '$interrupt', durationMs: 1 })
+    observer.onStepSettled!(stepCtx({ stepName: 'callSubs' }), settled('interrupt', {
+      next: { kind: 'pause' },
+      fork: { branches: [{ name: 's1', status: 'paused', touchedKeys: [] }, { name: 's2', status: 'done', touchedKeys: [] }] },
+    }))
+    observer.onRunEnd!(runCtx(), { signal: '$interrupt', durationMs: 3 })
+
+    const forkStep = spanNamed('harness.step callSubs')
+    expect(forkStep.end).toHaveBeenCalledOnce()
+    expect(forkStep.setAttribute).toHaveBeenCalledWith('harness.step.outcome', 'interrupt')
+    expect(endOrder(forkStep)).toBeGreaterThan(endOrder(spanNamed('harness.branch s1')))
+    expect(endOrder(forkStep)).toBeGreaterThan(endOrder(spanNamed('harness.branch s2')))
+    expect(endOrder(forkStep)).toBeLessThan(endOrder(spanNamed('harness.run agent-1')))
+  })
+
+  it('opens no step span for a run that never started', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onStepStart!(stepCtx())
+
+    expect(startSpan).not.toHaveBeenCalled()
+  })
+})
+
+// ---- Branch span ----
+
+describe('branch span', () => {
+
+  it('opens "harness.branch {name}" under the containing step span with the branch attributes', () => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+
+    const call = startSpan.mock.calls[2]!
+    expect(call[0]).toBe('harness.branch credit')
+    expect(call[1]).toEqual({ kind: SpanKind.INTERNAL, attributes: { 'harness.branch.name': 'credit', 'harness.branch.path': ['credit'] } })
+    expect(parentSpanOf(call[2])).toBe(spanNamed('harness.step review'))
+    expect(spanNamed('harness.run agent-1').end).not.toHaveBeenCalled()
+  })
+
+  it("keeps two sibling branches' step spans apart when interleaved", () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['fraud'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'checkCredit', branchPath: ['credit'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'checkFraud', branchPath: ['fraud'] }))
+    observer.onStepSettled!(stepCtx({ stepName: 'checkCredit', branchPath: ['credit'] }), settled('ok'))
+
+    expect(spanNamed('harness.step checkCredit').end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.step checkFraud').end).not.toHaveBeenCalled()
+    expect(spanNamed('harness.branch credit').end).not.toHaveBeenCalled()
+  })
+
+  it("parents a nested branch under the containing branch's current step span", () => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onRunStart!(runCtx({ branchPath: ['outer'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'innerReview', branchPath: ['outer'] }))
+
+    observer.onRunStart!(runCtx({ branchPath: ['outer', 'inner'] }))
+
+    const call = startSpan.mock.calls.at(-1)!
+    expect(call[0]).toBe('harness.branch inner')
+    expect(parentSpanOf(call[2])).toBe(spanNamed('harness.step innerReview'))
+  })
+
+  it("a branch's onRunEnd ends only its span, records its signal and no metric; the top-level end records it", () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const { meterProvider, histogram } = makeMeterProvider()
+    const observer = createOtelObserver(tracer, { meterProvider })
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: 'done', durationMs: 5 })
+
+    const branch = spanNamed('harness.branch credit')
+    expect(branch.end).toHaveBeenCalledOnce()
+    expect(branch.setAttribute).toHaveBeenCalledWith('harness.run.signal', 'done')
+    expect(histogram.record).not.toHaveBeenCalled()
+    expect(spanNamed('harness.run agent-1').end).not.toHaveBeenCalled()
+
+    observer.onStepSettled!(stepCtx({ stepName: 'review' }), settled('ok'))
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 20 })
+    expect(histogram.record).toHaveBeenCalledOnce()
+  })
+
+  it('marks a branch ERROR with error.type when it ends with an error', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: '$error', durationMs: 1, error: new SyntaxError('s') })
+
+    const branch = spanNamed('harness.branch credit')
+    expect(branch.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR, message: 'SyntaxError: s' })
+    expect(branch.setAttribute).toHaveBeenCalledWith('error.type', 'SyntaxError')
+  })
+})
+
+// ---- Lineages keyed by run ----
+
+describe('lineages keyed by run', () => {
+
+  it('keeps two runs sharing one observer in separate trees', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    const r1 = runCtx({ agentId: 'main', runId: 'R1' })
+    const r2 = runCtx({ agentId: 'sub', runId: 'R2' })
+    observer.onRunStart!(r1)
+    observer.onStepStart!(stepCtx({ stepName: 's', runId: 'R1' }))
+
+    observer.onRunStart!(r2)
+    observer.onStepStart!(stepCtx({ stepName: 's', runId: 'R2' }))
+    observer.onStepSettled!(stepCtx({ stepName: 's', runId: 'R2' }), settled('ok'))
+    observer.onRunEnd!(r2, { signal: 'done', durationMs: 1 })
+
+    expect(spanNamed('harness.step s', 1).end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.run sub').end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.step s', 0).end).not.toHaveBeenCalled()
+    expect(spanNamed('harness.run main').end).not.toHaveBeenCalled()
+  })
+
+  it('does not collide branch paths that join to the same string', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'f' }))
+    observer.onRunStart!(runCtx({ branchPath: ['a'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'g', branchPath: ['a'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['a', 'b'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['a/b'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'x', branchPath: ['a', 'b'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'y', branchPath: ['a/b'] }))
+
+    observer.onStepSettled!(stepCtx({ stepName: 'x', branchPath: ['a', 'b'] }), settled('ok'))
+
+    expect(spanNamed('harness.step x').end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.step y').end).not.toHaveBeenCalled()
+  })
+
+  it("restarting an open run ends that run's lineages only", () => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ agentId: 'main', runId: 'R1' }))
+    observer.onStepStart!(stepCtx({ stepName: 'work', runId: 'R1' }))
+    observer.onRunStart!(runCtx({ agentId: 'main', runId: 'R1', branchPath: ['x'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'bx', runId: 'R1', branchPath: ['x'] }))
+    observer.onRunStart!(runCtx({ agentId: 'other', runId: 'R2' }))
+    observer.onStepStart!(stepCtx({ stepName: 'o', runId: 'R2' }))
+    const r1Spans = [spanNamed('harness.run main'), spanNamed('harness.step work'), spanNamed('harness.branch x'), spanNamed('harness.step bx')]
+    const r2Spans = [spanNamed('harness.run other'), spanNamed('harness.step o')]
+    const startsBefore = startSpan.mock.calls.length
+
+    observer.onRunStart!(runCtx({ agentId: 'main', runId: 'R1' }))
+
+    for (const span of r1Spans) expect(span.end).toHaveBeenCalledOnce()
+    for (const span of r2Spans) expect(span.end).not.toHaveBeenCalled()
+    expect(startSpan.mock.calls.length).toBe(startsBefore + 1)
+  })
+
+  it('restarting an open branch ends that branch and its nested branches only', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'f' }))
+    observer.onRunStart!(runCtx({ branchPath: ['x'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'g', branchPath: ['x'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['x', 'y'] }))
+    observer.onRunStart!(runCtx({ branchPath: ['z'] }))
+
+    observer.onRunStart!(runCtx({ branchPath: ['x'] }))
+
+    expect(spanNamed('harness.branch x', 0).end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.step g').end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.branch y').end).toHaveBeenCalledOnce()
+    expect(spanNamed('harness.run agent-1').end).not.toHaveBeenCalled()
+    expect(spanNamed('harness.step f').end).not.toHaveBeenCalled()
+    expect(spanNamed('harness.branch z').end).not.toHaveBeenCalled()
+  })
+
+  it('does not isolate runs with an empty runId', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ agentId: 'first', runId: '' }))
+
+    observer.onRunStart!(runCtx({ agentId: 'second', runId: '' }))
+
+    expect(spanNamed('harness.run first').end).toHaveBeenCalledOnce()
+  })
+})
+
+// ---- Metric ----
+
+describe('harness.run.duration', () => {
+
+  it('creates one meter and one histogram at construction, scoped to the package version', () => {
+    const { tracer } = makeRecordingTracer()
+    const { meterProvider, getMeter, createHistogram } = makeMeterProvider()
+
+    createOtelObserver(tracer, { meterProvider })
+
+    expect(getMeter).toHaveBeenCalledOnce()
+    expect(getMeter).toHaveBeenCalledWith('@noetaris/harness-otel', PACKAGE_VERSION)
+    expect(createHistogram).toHaveBeenCalledOnce()
+    expect(createHistogram).toHaveBeenCalledWith('harness.run.duration', { unit: 's' })
+  })
+
+  it('records a top-level run in seconds with the agent id and signal', () => {
+    const { tracer } = makeRecordingTracer()
+    const { meterProvider, histogram } = makeMeterProvider()
+    const observer = createOtelObserver(tracer, { meterProvider })
+    observer.onRunStart!(runCtx())
+
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 2500 })
+
+    expect(histogram.record).toHaveBeenCalledWith(2.5, { 'harness.agent.id': 'agent-1', 'harness.run.signal': 'done' })
+  })
+
+  it('records nothing and does not throw without a meterProvider', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    expect(() => observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 500 })).not.toThrow()
+    expect(spanNamed('harness.run agent-1').end).toHaveBeenCalledOnce()
+  })
+})
+
+// ---- Events nobody claims ----
+
+describe('unclaimed events', () => {
+
+  it('adds the event name to the step span, or the run span when no step is open, without the payload', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onEvent!(stepCtx(), 'custom.before', { secret: 1 })
+    observer.onStepStart!(stepCtx())
+    observer.onEvent!(stepCtx(), 'custom.during', { secret: 2 })
+
+    expect(spanNamed('harness.run agent-1').addEvent).toHaveBeenCalledWith('custom.before')
+    expect(spanNamed('harness.step step-1').addEvent).toHaveBeenCalledWith('custom.during')
+    expect(vi.mocked(spanNamed('harness.step step-1').addEvent).mock.calls[0]).toHaveLength(1)
+  })
+
+  it('does nothing for an event outside any started run', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    expect(() => observer.onEvent!(stepCtx(), 'custom', {})).not.toThrow()
+    expect(startSpan).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['llm.request', { callId: 'c1', modelId: 'm', providerName: 'p' }],
+    ['llm.response', { callId: 'c1', modelId: 'm', providerName: 'p', stopReason: 'end', tokens: { input: 1, output: 1 } }],
+    ['llm.error', { callId: 'c1', modelId: 'm', providerName: 'p', error: new Error('x') }],
+    ['tool.call', { toolName: 'search', toolCallId: 't1' }],
+    ['tool.result', { toolName: 'search', toolCallId: 't1', durationMs: 1 }],
+  ])('treats %s like any other event without an extension', (type, payload) => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+    const startsBefore = startSpan.mock.calls.length
+
+    observer.onEvent!(stepCtx(), type, payload)
+
+    expect(spanNamed('harness.step step-1').addEvent).toHaveBeenCalledWith(type)
+    expect(startSpan.mock.calls.length).toBe(startsBefore)
+  })
+
+  it('writes no gen_ai.* attribute anywhere in a run', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onEvent!(stepCtx({ stepName: 'review' }), 'llm.request', { callId: 'c1', modelId: 'm', providerName: 'p' })
+    observer.onEvent!(stepCtx({ stepName: 'review' }), 'llm.response', { callId: 'c1', modelId: 'm', providerName: 'p', stopReason: 'end', tokens: { input: 1, output: 1 } })
+    observer.onEvent!(stepCtx({ stepName: 'review' }), 'tool.call', { toolName: 'search', toolCallId: 't1' })
+    observer.onEvent!(stepCtx({ stepName: 'review' }), 'tool.result', { toolName: 'search', toolCallId: 't1', durationMs: 1 })
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: 'done', durationMs: 1 })
+    observer.onStepSettled!(stepCtx({ stepName: 'review' }), settled('error', { error: new Error('e') }))
+    observer.onRunEnd!(runCtx(), { signal: '$error', durationMs: 1, error: new Error('e') })
+
+    const keys: string[] = []
+    startSpan.mock.calls.forEach((call, i) => {
+      keys.push(...Object.keys((call[1] as { attributes?: Attributes } | undefined)?.attributes ?? {}))
+      const span = startSpan.mock.results[i]!.value as Span
+      keys.push(...vi.mocked(span.setAttribute).mock.calls.map(c => c[0]))
+      keys.push(...vi.mocked(span.setAttributes).mock.calls.flatMap(c => Object.keys(c[0])))
+    })
+    expect(keys.length).toBeGreaterThan(0)
+    expect(keys.filter(k => k.startsWith('gen_ai.'))).toEqual([])
+  })
+})
+
+// ---- Extension contract ----
+
+describe('extensions', () => {
+
+  it('calls each factory once per observer, with the tracer and meterProvider', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer } = makeRecordingTracer()
+    const { meterProvider } = makeMeterProvider()
+
+    const first = createOtelObserver(tracer, { meterProvider, extensions: [a.extension] })
+    const second = createOtelObserver(tracer, { extensions: [a.extension] })
+    first.onRunStart!(runCtx({ runId: 'R1' }))
+    first.onRunStart!(runCtx({ runId: 'R2' }))
+    second.onRunStart!(runCtx({ runId: 'R1' }))
+
+    expect(a.envs).toEqual([{ tracer, meterProvider }, { tracer, meterProvider: undefined }])
+    expect(a.states).toHaveLength(3)
+    // each observer drives its own lineage for R1: no '$abandoned' crosses observers
+    expect(hooksOf(log, 'onRunEnd')).toEqual([])
+  })
+
+  it('opens a run in order: decorateRun of each extension, the root span, then createState of each', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const b = fakeExtension('B', log)
+    const { tracer, startSpan } = makeRecordingTracer()
+    startSpan.mockImplementation((name: string) => { log.push(['tracer', 'startSpan', name]); return makeMockSpan() })
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+
+    observer.onRunStart!(runCtx())
+
+    expect(log.map(([e, h, arg]) => (e === 'tracer' ? `startSpan ${String(arg)}` : `${e}.${h}`)))
+      .toEqual(['A.decorateRun', 'B.decorateRun', 'startSpan harness.run agent-1', 'A.createState', 'B.createState'])
+  })
+
+  it.each([
+    ['both name it: the later one wins', { name: 'from A' }, { name: 'from B' }, 'from B'],
+    ['only the earlier one names it', { name: 'from A' }, { attributes: { b: 1 } }, 'from A'],
+    ['nobody names it', { attributes: { a: 1 } }, {}, 'harness.run agent-1'],
+  ])('names the root when %s', (_case, decorateA, decorateB, expected) => {
+    const log: LogEntry[] = []
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, {
+      extensions: [fakeExtension('A', log, { decorate: decorateA }).extension, fakeExtension('B', log, { decorate: decorateB }).extension],
     })
 
-    it('still pairs LIFO without callId', () => {
-      // arrange
-      const { observer, step, spanNamed } = openStep()
-      observer.onEvent!(step, 'llm.request', llmRequest())
-      observer.onEvent!(step, 'llm.request', llmRequest())
-      const [first, second] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+    observer.onRunStart!(runCtx())
 
-      // act
-      observer.onEvent!(step, 'llm.response', llmResponse(10))
+    expect(startSpan.mock.calls[0]![0]).toBe(expected)
+  })
 
-      // assert
-      expect(second.end).toHaveBeenCalledOnce()
-      expect(first.end).not.toHaveBeenCalled()
-      observer.onEvent!(step, 'llm.response', llmResponse(20))
-      expect(first.end).toHaveBeenCalledOnce()
+  it('merges root attributes as user < built-ins < earlier extension < later extension', () => {
+    const log: LogEntry[] = []
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, {
+      attributes: { user: 'u', 'harness.agent.id': 'user', clash: 'user' },
+      extensions: [
+        fakeExtension('A', log, { decorate: { attributes: { 'harness.agent.id': 'A', clash: 'A', a: 'a' } } }).extension,
+        fakeExtension('B', log, { decorate: { attributes: { clash: 'B' } } }).extension,
+      ],
     })
 
-    it('does not let a callId request disturb the LIFO counter', () => {
-      // arrange
-      const { observer, step, spanNamed } = openStep()
-      observer.onEvent!(step, 'llm.request', llmRequest())
-      observer.onEvent!(step, 'llm.request', llmRequest('b'))
-      const [a, b] = [spanNamed('chat m', 0), spanNamed('chat m', 1)]
+    observer.onRunStart!(runCtx())
 
-      // act
-      observer.onEvent!(step, 'llm.response', llmResponse(10))
-
-      // assert
-      expect(a.end).toHaveBeenCalledOnce()
-      expect(b.end).not.toHaveBeenCalled()
-      observer.onEvent!(step, 'llm.response', llmResponse(20, 'b'))
-      expect(b.end).toHaveBeenCalledOnce()
-    })
-
-    it('falls back to a new span for a response whose callId has no open request', () => {
-      // arrange
-      const { observer, step, startSpan, spanNamed } = openStep()
-      const before = startSpan.mock.calls.length
-
-      // act
-      observer.onEvent!(step, 'llm.response', llmResponse(10, 'zz'))
-
-      // assert
-      expect(startSpan.mock.calls.length).toBe(before + 1)
-      const span = spanNamed('chat m')
-      expect(span.setAttribute).toHaveBeenCalledWith('gen_ai.usage.input_tokens', 10)
-      expect(span.end).toHaveBeenCalledOnce()
+    expect((startSpan.mock.calls[0]![1] as { attributes: Attributes }).attributes).toEqual({
+      user: 'u', 'harness.agent.id': 'A', clash: 'B', a: 'a', 'harness.session.id': 'sess-1', 'harness.run.id': 'run-1',
     })
   })
 
+  it('decorates only the top-level run and gives createState the lineage identity only', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    observer.onRunStart!(runCtx({ runId: 'R1', parentRunId: 'P', instanceId: 'I' }))
+    observer.onStepStart!(stepCtx({ stepName: 'review', runId: 'R1' }))
+    observer.onRunStart!(runCtx({ runId: 'R1', branchPath: ['credit'], parentRunId: 'P', instanceId: 'I' }))
+
+    expect(hooksOf(log, 'decorateRun')).toHaveLength(1)
+    expect(hooksOf(log, 'createState').map(([, , arg]) => arg)).toEqual([
+      { agentId: 'agent-1', sessionId: 'sess-1', runId: 'R1' },
+      { agentId: 'agent-1', sessionId: 'sess-1', runId: 'R1', branchPath: ['credit'] },
+    ])
+  })
+
+  it('routes a claimed event to every claimer with its lineage state, and not to addEvent', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log, { claims: ['tool.call'] })
+    const b = fakeExtension('B', log, { claims: ['tool.call', 'llm.request'] })
+    const c = fakeExtension('C', log, { claims: ['other'] })
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension, c.extension] })
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+    const payload = { toolName: 'search', toolCallId: 't1' }
+
+    observer.onEvent!(stepCtx(), 'tool.call', payload)
+
+    const events = hooksOf(log, 'onEvent')
+    expect(events.map(([e]) => e)).toEqual(['A', 'B'])
+    const [, , arg] = events[0]!
+    const e = arg as { ctx: unknown; type: string; payload: unknown; state: FakeState; parent: Context }
+    expect(e.ctx).toEqual(stepCtx())
+    expect(e.type).toBe('tool.call')
+    expect(e.payload).toBe(payload)
+    expect(e.state).toBe(a.states[0])
+    expect(spanNamed('harness.step step-1').addEvent).not.toHaveBeenCalled()
+  })
+
+  it('resolves the parent to the step span, else the run span, else the active context, without a context manager', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log, { claims: ['x'] })
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+    const parents = () => hooksOf(log, 'onEvent').map(([, , arg]) => (arg as { parent: Context }).parent)
+
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    observer.onEvent!(stepCtx({ runId: 'R1' }), 'x', {})
+    observer.onStepStart!(stepCtx({ runId: 'R1' }))
+    observer.onEvent!(stepCtx({ runId: 'R1' }), 'x', {})
+    observer.onStepStart!(stepCtx({ runId: 'ORPHAN' }))
+    observer.onEvent!(stepCtx({ runId: 'ORPHAN' }), 'x', {})
+
+    const [beforeStep, inStep, orphan] = parents()
+    expect(trace.getSpan(beforeStep!)).toBe(spanNamed('harness.run agent-1'))
+    expect(trace.getSpan(inStep!)).toBe(spanNamed('harness.step step-1'))
+    expect(orphan).toBe(context.active())
+    expect(orphan).toBe(ROOT_CONTEXT)
+  })
+
+  it('ends a lineage with the extensions first, in order, then the core; the error key only when the run had one', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const b = fakeExtension('B', log)
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+    const failure = new Error('boom')
+
+    observer.onRunEnd!(runCtx({ runId: 'R1' }), { signal: 'done', durationMs: 7 })
+    observer.onRunEnd!(runCtx({ runId: 'R2' }), { signal: '$error', durationMs: 8, error: failure })
+
+    expect(hooksOf(log, 'onRunEnd').map(([e]) => e)).toEqual(['A', 'B', 'A', 'B'])
+    const [r1, r2] = runEndsOf(log, 'A')
+    expect(r1).toEqual({
+      lineage: { agentId: 'agent-1', sessionId: 'sess-1', runId: 'R1' },
+      signal: 'done', durationMs: 7, span: spanNamed('harness.run agent-1', 0), state: a.states[0], parent: undefined,
+      spanEndedBefore: 0,
+    })
+    expect('error' in r1!).toBe(false)
+    expect(r2!.error).toBe(failure)
+    expect(r2!.spanEndedBefore).toBe(0)
+    expect(spanNamed('harness.run agent-1', 1).end).toHaveBeenCalledOnce()
+  })
+
+  it("gives a branch's onRunEnd the containing lineage's state for the same extension, for roll-ups", () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log, { claims: ['x'] })
+    const b = fakeExtension('B', log, { claims: ['x'] })
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+    observer.onEvent!(stepCtx({ branchPath: ['credit'] }), 'x', {})
+    observer.onEvent!(stepCtx({ branchPath: ['credit'] }), 'x', {})
+    observer.onEvent!(stepCtx({ stepName: 'review' }), 'x', {})
+
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: 'done', durationMs: 1 })
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })
+
+    const [aRoot, aBranch] = a.states
+    expect(runEndsOf(log, 'A')[0]!.parent).toBe(aRoot)
+    expect(runEndsOf(log, 'B')[0]!.parent).toBe(b.states[0])
+    expect(aRoot!.rolledUp).toBe(2)
+    expect(aBranch!.own).toBe(2)
+    expect(aRoot!.own).toBe(1)
+  })
+
+  it('creates state for an orphan lineage and still ends it with the extensions', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    observer.onStepStart!(stepCtx({ runId: 'R1' }))
+    observer.onRunEnd!(runCtx({ runId: 'R1' }), { signal: 'done', durationMs: 1 })
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+
+    expect(hooksOf(log, 'createState')).toHaveLength(2)
+    const ends = runEndsOf(log, 'A')
+    expect(ends).toHaveLength(1)
+    expect(ends[0]!.span).toBeUndefined()
+    expect(ends[0]!.signal).toBe('done')
+  })
+
+  it('abandons a restarted run and its open branches, deepest first, telling the extensions', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000)
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const { meterProvider, histogram } = makeMeterProvider()
+    const observer = createOtelObserver(tracer, { meterProvider, extensions: [a.extension] })
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    observer.onStepStart!(stepCtx({ stepName: 'review', runId: 'R1' }))
+    observer.onRunStart!(runCtx({ runId: 'R1', branchPath: ['credit'] }))
+    vi.setSystemTime(1_250)
+
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+
+    const [branchEnd, runEnd] = runEndsOf(log, 'A')
+    expect((branchEnd!.lineage as LineageInfo).branchPath).toEqual(['credit'])
+    expect((runEnd!.lineage as LineageInfo).branchPath).toBeUndefined()
+    for (const end of [branchEnd!, runEnd!]) {
+      expect(end.signal).toBe('$abandoned')
+      expect(end.durationMs).toBe(250)
+      expect('error' in end).toBe(false)
+      expect(end.spanEndedBefore).toBe(0)
+    }
+    expect(branchEnd!.parent).toBe(a.states[0])
+    expect(runEnd!.parent).toBeUndefined()
+    expect(spanNamed('harness.branch credit').setAttribute).toHaveBeenCalledWith('harness.run.signal', '$abandoned')
+    expect(spanNamed('harness.run agent-1', 0).setAttribute).toHaveBeenCalledWith('harness.run.signal', '$abandoned')
+    expect(spanNamed('harness.run agent-1', 0).end).toHaveBeenCalledOnce()
+    expect(histogram.record).not.toHaveBeenCalled()
+  })
+
+  it('keeps serving the other claimers when one throws in onEvent, then rethrows the first error', () => {
+    const log: LogEntry[] = []
+    const errA = new Error('A failed')
+    const errB = new Error('B failed')
+    const a = fakeExtension('A', log, { claims: ['x'], throwIn: { onEvent: errA } })
+    const b = fakeExtension('B', log, { claims: ['x'], throwIn: { onEvent: errB } })
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+    observer.onRunStart!(runCtx())
+
+    let thrown: unknown
+    try { observer.onEvent!(stepCtx(), 'x', {}) } catch (e) { thrown = e }
+
+    expect(hooksOf(log, 'onEvent').map(([e]) => e)).toEqual(['A', 'B'])
+    expect(thrown).toBe(errA)
+  })
+
+  it('still ends the root when extensions throw in onRunEnd, then rethrows the first error', () => {
+    const log: LogEntry[] = []
+    const errA = new Error('A failed')
+    const errB = new Error('B failed')
+    const a = fakeExtension('A', log, { throwIn: { onRunEnd: errA } })
+    const b = fakeExtension('B', log, { throwIn: { onRunEnd: errB } })
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+    observer.onRunStart!(runCtx())
+
+    let thrown: unknown
+    try { observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 }) } catch (e) { thrown = e }
+
+    expect(thrown).toBe(errA)
+    expect(hooksOf(log, 'onRunEnd').map(([e]) => e)).toEqual(['A', 'B'])
+    const root = spanNamed('harness.run agent-1')
+    expect(root.setAttribute).toHaveBeenCalledWith('harness.run.signal', 'done')
+    expect(root.end).toHaveBeenCalledOnce()
+    // the lineage is gone: a new start is not a restart
+    observer.onRunStart!(runCtx())
+    expect(hooksOf(log, 'onRunEnd')).toHaveLength(2)
+  })
+
+  it('still starts the root and creates every state when decorateRun throws, then rethrows', () => {
+    const log: LogEntry[] = []
+    const errA = new Error('decorate failed')
+    const a = fakeExtension('A', log, { throwIn: { decorateRun: errA }, decorate: { name: 'never' } })
+    const b = fakeExtension('B', log)
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+
+    expect(() => observer.onRunStart!(runCtx())).toThrow(errA)
+
+    expect(startSpan.mock.calls[0]![0]).toBe('harness.run agent-1')
+    expect(a.states).toHaveLength(1)
+    expect(b.states).toHaveLength(1)
+  })
+
+  it('skips an extension for a lineage whose createState threw, and serves the others', () => {
+    const log: LogEntry[] = []
+    const errA = new Error('state failed')
+    const a = fakeExtension('A', log, { claims: ['x'], throwIn: { createState: errA }, scope: () => makeMockSpan() })
+    const b = fakeExtension('B', log, { claims: ['x'] })
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+
+    expect(() => observer.onRunStart!(runCtx())).toThrow(errA)
+    observer.onStepStart!(stepCtx())
+    observer.onEvent!(stepCtx(), 'x', {})
+    void observer.wrap!(stepCtx(), { kind: 'event', type: 'x', payload: {} }, async () => undefined)
+    observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })
+
+    expect(log.filter(([e, h]) => e === 'A' && h !== 'decorateRun' && h !== 'createState')).toEqual([])
+    expect(hooksOf(log, 'onEvent').map(([e]) => e)).toEqual(['B'])
+    expect(runEndsOf(log, 'B')).toHaveLength(1)
+  })
+
+  it('serves an extension that has only createState: claimed events are swallowed and runs still end', () => {
+    const minimal: OtelExtension = () => ({ name: 'minimal', claims: ['x'], createState: () => ({}) })
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [minimal] })
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx())
+
+    expect(() => observer.onEvent!(stepCtx(), 'x', {})).not.toThrow()
+    observer.onStepSettled!(stepCtx(), settled('ok'))
+    expect(() => observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })).not.toThrow()
+
+    expect(spanNamed('harness.step step-1').addEvent).not.toHaveBeenCalled()
+    expect(spanNamed('harness.run agent-1').end).toHaveBeenCalledOnce()
+  })
+
+  it('throws from createOtelObserver when a factory throws', () => {
+    const failure = new Error('factory failed')
+    const { tracer } = makeRecordingTracer()
+    const broken: OtelExtension = () => { throw failure }
+
+    expect(() => createOtelObserver(tracer, { extensions: [broken] })).toThrow(failure)
+  })
+
+  it('calls no extension for an event outside any started run', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log, { claims: ['x'] })
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    expect(() => observer.onEvent!(stepCtx(), 'x', {})).not.toThrow()
+
+    expect(hooksOf(log, 'onEvent')).toEqual([])
+  })
+
+  it('parents a branch under the container root span when no step is open there', () => {
+    const { tracer, startSpan, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+
+    const call = startSpan.mock.calls[1]!
+    expect(call[0]).toBe('harness.branch credit')
+    expect(parentSpanOf(call[2])).toBe(spanNamed('harness.run agent-1'))
+  })
+
+  it('starts no span for a branch with no containing lineage, but still gives it state', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: 'done', durationMs: 1 })
+
+    expect(startSpan).not.toHaveBeenCalled()
+    expect(a.states).toHaveLength(1)
+    const [end] = runEndsOf(log, 'A')
+    expect(end!.span).toBeUndefined()
+    expect(end!.parent).toBeUndefined()
+  })
+
+  it("gives no parent state to a branch whose container's createState threw for that extension", () => {
+    const log: LogEntry[] = []
+    const errA = new Error('state failed')
+    const a = fakeExtension('A', log, {
+      throwIn: { createState: errA },
+      throwWhen: (_hook, arg) => (arg as LineageInfo).branchPath === undefined,
+    })
+    const b = fakeExtension('B', log)
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension, b.extension] })
+    expect(() => observer.onRunStart!(runCtx())).toThrow(errA)
+    observer.onStepStart!(stepCtx({ stepName: 'review' }))
+    observer.onRunStart!(runCtx({ branchPath: ['credit'] }))
+
+    observer.onRunEnd!(runCtx({ branchPath: ['credit'] }), { signal: 'done', durationMs: 1 })
+
+    expect(runEndsOf(log, 'A')[0]!.parent).toBeUndefined()
+    expect(runEndsOf(log, 'B')[0]!.parent).toBe(b.states[0])
+  })
+
+  it('does nothing for onRunEnd of a run that never started', () => {
+    const log: LogEntry[] = []
+    const a = fakeExtension('A', log)
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer, { extensions: [a.extension] })
+
+    expect(() => observer.onRunEnd!(runCtx(), { signal: 'done', durationMs: 1 })).not.toThrow()
+
+    expect(hooksOf(log, 'onRunEnd')).toEqual([])
+  })
 })
