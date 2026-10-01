@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { type Span, type Context, type MeterProvider, type Attributes, SpanStatusCode, SpanKind, ROOT_CONTEXT, context, trace } from '@opentelemetry/api'
+import { type Span, type SpanContext, type Context, type MeterProvider, type Attributes, SpanStatusCode, SpanKind, ROOT_CONTEXT, context, trace, createTraceState } from '@opentelemetry/api'
 import type { StepSettledEvent, WrapScope } from '@noetaris/harness'
 import { createOtelObserver } from './otel-observer.js'
 import type { LineageInfo, OtelExtension, OtelExtensionHooks } from './extension.js'
@@ -460,6 +460,142 @@ describe('branch span', () => {
 })
 
 // ---- Lineages keyed by run ----
+
+describe('run links', () => {
+  const TRACE = '0af7651916cd43dd8448eb211c80319c'
+  const SPAN = 'b7ad6b7169203331'
+  const carrier = { traceparent: `00-${TRACE}-${SPAN}-01` }
+  const remote = { traceId: TRACE, spanId: SPAN, traceFlags: 1, isRemote: true }
+
+  type Options = { attributes: Attributes; links?: unknown[] }
+  const optionsOf = (startSpan: ReturnType<typeof makeRecordingTracer>['startSpan'], i = 0): Options =>
+    startSpan.mock.calls[i]![1] as Options
+
+  it('links a resumed run to the carried root context and records the run it resumes', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), resumedFrom: { runId: 'R1', carrier } })
+
+    const options = optionsOf(startSpan)
+    expect(options.links).toEqual([{ context: expect.objectContaining(remote), attributes: { 'harness.link.type': 'resumed_from' } }])
+    expect(options.attributes['harness.resumed_from.run_id']).toBe('R1')
+  })
+
+  it('links a branched run to its source and records the source session and run', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), branchedFrom: { sessionId: 'S0', runId: 'R0', carrier } })
+
+    const options = optionsOf(startSpan)
+    expect(options.links).toEqual([{ context: expect.objectContaining(remote), attributes: { 'harness.link.type': 'branched_from' } }])
+    expect(options.attributes['harness.branched_from.session_id']).toBe('S0')
+    expect(options.attributes['harness.branched_from.run_id']).toBe('R0')
+    expect(options.attributes).not.toHaveProperty('harness.resumed_from.run_id')
+  })
+
+  it.each([
+    { name: 'no carrier', ref: { runId: 'R1' } },
+    { name: 'a malformed carrier', ref: { runId: 'R1', carrier: { traceparent: 'garbage' } } },
+  ])('records the resumed run but adds no link for $name', ({ ref }) => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    expect(() => observer.onRunStart!({ ...runCtx({ runId: 'R2' }), resumedFrom: ref })).not.toThrow()
+
+    const options = optionsOf(startSpan)
+    expect(options.attributes['harness.resumed_from.run_id']).toBe('R1')
+    expect('links' in options).toBe(false)
+  })
+
+  it('prefers resumedFrom when both references are present', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), resumedFrom: { runId: 'R1', carrier }, branchedFrom: { sessionId: 'S0', runId: 'R0', carrier } })
+
+    const options = optionsOf(startSpan)
+    expect(options.links).toEqual([{ context: expect.objectContaining(remote), attributes: { 'harness.link.type': 'resumed_from' } }])
+    expect(options.attributes['harness.resumed_from.run_id']).toBe('R1')
+    expect(options.attributes).not.toHaveProperty('harness.branched_from.session_id')
+    expect(options.attributes).not.toHaveProperty('harness.branched_from.run_id')
+  })
+
+  it('never links a branch span or gives it reference attributes', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+    observer.onStepStart!(stepCtx({ runId: 'R2', stepName: 'fork' }))
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2', branchPath: ['a'] }), resumedFrom: { runId: 'R1', carrier } })
+
+    const branchOptions = optionsOf(startSpan, 2)
+    expect(startSpan.mock.calls[2]![0]).toBe('harness.branch a')
+    expect('links' in branchOptions).toBe(false)
+    expect(branchOptions.attributes).not.toHaveProperty('harness.resumed_from.run_id')
+  })
+
+  it('carry returns the root span context as traceparent and tracestate', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    vi.mocked(spanNamed('harness.run agent-1').spanContext).mockReturnValue({ traceId: TRACE, spanId: SPAN, traceFlags: 1, traceState: createTraceState('vendor1=a') })
+
+    expect(observer.carry!(runCtx({ runId: 'R1' }))).toEqual({ traceparent: `00-${TRACE}-${SPAN}-01`, tracestate: 'vendor1=a' })
+  })
+
+  it('carry still carries a root that is not recording, with its sampled bit unset', () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    const root = spanNamed('harness.run agent-1')
+    vi.mocked(root.isRecording).mockReturnValue(false)
+    vi.mocked(root.spanContext).mockReturnValue({ traceId: TRACE, spanId: SPAN, traceFlags: 0 })
+
+    expect(observer.carry!(runCtx({ runId: 'R1' }))).toEqual({ traceparent: `00-${TRACE}-${SPAN}-00` })
+  })
+
+  it.each([
+    { name: 'the root span context is not valid', ctx: runCtx({ runId: 'R1' }) },
+    { name: 'the context is a branch', ctx: runCtx({ runId: 'R1', branchPath: ['a'] }) },
+    { name: 'no run with that id started', ctx: runCtx({ runId: 'unknown' }) },
+  ])('carry returns undefined when $name', ({ ctx }) => {
+    const { tracer } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+
+    expect(observer.carry!(ctx)).toBeUndefined()
+  })
+
+  it('carry returns each run its own root context when one observer serves two runs', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+    const rootOf = (i: number): Span => startSpan.mock.results[i]!.value as Span
+    vi.mocked(rootOf(0).spanContext).mockReturnValue({ traceId: TRACE, spanId: '1111111111111111', traceFlags: 1 })
+    vi.mocked(rootOf(1).spanContext).mockReturnValue({ traceId: TRACE, spanId: '2222222222222222', traceFlags: 1 })
+
+    expect(observer.carry!(runCtx({ runId: 'R1' }))).toEqual({ traceparent: `00-${TRACE}-1111111111111111-01` })
+    expect(observer.carry!(runCtx({ runId: 'R2' }))).toEqual({ traceparent: `00-${TRACE}-2222222222222222-01` })
+  })
+
+  it('a carried context comes back as the next run\'s link', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R1' }))
+    const rootContext = { traceId: TRACE, spanId: SPAN, traceFlags: 1, traceState: createTraceState('vendor1=a') }
+    vi.mocked((startSpan.mock.results[0]!.value as Span).spanContext).mockReturnValue(rootContext)
+    const carried = observer.carry!(runCtx({ runId: 'R1' }))!
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), resumedFrom: { runId: 'R1', carrier: carried } })
+
+    const link = (optionsOf(startSpan, 1).links as Array<{ context: SpanContext }>)[0]!
+    expect(link.context).toMatchObject({ traceId: TRACE, spanId: SPAN, traceFlags: 1, isRemote: true })
+    expect(link.context.traceState!.serialize()).toBe('vendor1=a')
+  })
+})
 
 describe('lineages keyed by run', () => {
 

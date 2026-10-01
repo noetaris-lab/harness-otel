@@ -1,8 +1,9 @@
-import type { Tracer, MeterProvider, Context, Attributes, Span } from '@opentelemetry/api'
-import { SpanStatusCode, SpanKind, context, trace } from '@opentelemetry/api'
+import type { Tracer, MeterProvider, Context, Attributes, Span, Link } from '@opentelemetry/api'
+import { SpanStatusCode, SpanKind, context, isSpanContextValid, trace } from '@opentelemetry/api'
 import type { Observer, RunContext, StepContext, StepSettledEvent, WrapScope } from '@noetaris/harness'
 import type { LineageInfo, OtelExtension, OtelExtensionHooks } from './extension.js'
 import { PACKAGE_VERSION } from './version.js'
+import { formatCarrier, parseCarrier } from './carrier.js'
 
 /**
  * Options for {@link createOtelObserver}.
@@ -72,6 +73,14 @@ function markError(span: Span, error: unknown): void {
   span.setAttribute('error.type', errorType(error))
 }
 
+/** The link from a run's root span to the run it continues or was branched from, when that run left a valid carrier. */
+function linkTo(ctx: RunContext): Link | undefined {
+  const ref = ctx.resumedFrom ?? ctx.branchedFrom
+  const sc = parseCarrier(ref?.carrier)
+  if (sc === undefined) return undefined
+  return { context: sc, attributes: { 'harness.link.type': ctx.resumedFrom !== undefined ? 'resumed_from' : 'branched_from' } }
+}
+
 /**
  * Runs extension calls for one observer hook, keeping the first error so the hook can finish its
  * own work and rethrow it at the end.
@@ -108,6 +117,13 @@ type Faults = ReturnType<typeof faults>
  *
  * A step that settles with an error, and a run or branch that ends with one, get ERROR status and
  * `error.type`. An event that no extension claims is added to the step span (or run span) by name.
+ *
+ * **Links between segments:** each run segment is its own trace. `carry` hands core the root span
+ * context (as W3C `traceparent`/`tracestate`), which core stores on the run's record. The root span
+ * of the run that resumes it gets a link back to it (`harness.link.type = resumed_from`) and
+ * `harness.resumed_from.run_id`; a branched session's first run links to the run it was branched
+ * from (`branched_from`) and gets `harness.branched_from.session_id` / `.run_id`. The attributes are
+ * set even when the earlier run left no carrier; the link needs one.
  *
  * **Metric** (requires `options.meterProvider`): `harness.run.duration` (histogram, `s`) per
  * top-level run, with `harness.agent.id` and `harness.run.signal`.
@@ -219,6 +235,11 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
           'harness.run.id':     ctx.runId,
           ...(ctx.parentRunId !== undefined ? { 'harness.parent_run.id': ctx.parentRunId } : {}),
           ...(ctx.instanceId !== undefined ? { 'harness.instance.id': ctx.instanceId } : {}),
+          ...(ctx.resumedFrom !== undefined
+            ? { 'harness.resumed_from.run_id': ctx.resumedFrom.runId }
+            : ctx.branchedFrom !== undefined
+              ? { 'harness.branched_from.session_id': ctx.branchedFrom.sessionId, 'harness.branched_from.run_id': ctx.branchedFrom.runId }
+              : {}),
         }
         for (const h of hooks) {
           const decoration = h.decorateRun === undefined ? undefined : f.attempt(() => h.decorateRun!(ctx))
@@ -226,7 +247,8 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
           if (decoration?.attributes !== undefined) attributes = { ...attributes, ...decoration.attributes }
         }
         const parentCtx = options?.parentContext ?? context.active()
-        addLineage(info, tracer.startSpan(name, { kind: SpanKind.INTERNAL, attributes }, parentCtx), f)
+        const link = linkTo(ctx)
+        addLineage(info, tracer.startSpan(name, { kind: SpanKind.INTERNAL, attributes, ...(link !== undefined ? { links: [link] } : {}) }, parentCtx), f)
         f.rethrow()
         return
       }
@@ -243,6 +265,13 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       )
       addLineage(info, span, f)
       f.rethrow()
+    },
+
+    carry(ctx: RunContext): Record<string, string> | undefined {
+      // Only a top-level run is continued by later runs; its root span context is what they link to.
+      if (ctx.branchPath !== undefined) return undefined
+      const sc = lineages.get(lineageKey(ctx.runId, undefined))?.span?.spanContext()
+      return sc !== undefined && isSpanContextValid(sc) ? formatCarrier(sc) : undefined
     },
 
     onRunEnd(ctx: RunContext, event: { signal: string; durationMs: number; error?: unknown }): void {
