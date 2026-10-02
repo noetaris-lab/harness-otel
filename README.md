@@ -68,7 +68,7 @@ and isolates each observer so one that throws never starves the others or crashe
 
 | Span | Kind | Attributes |
 |------|------|------------|
-| `harness.run {agentId}` | INTERNAL, root | `harness.agent.id`, `harness.session.id`, `harness.run.id`; `harness.parent_run.id` and `harness.instance.id` when the run has them; `harness.resumed_from.run_id`, or `harness.branched_from.session_id` and `harness.branched_from.run_id`, when the run continues another (see [Links between runs](#links-between-runs)); at the end `harness.run.signal` |
+| `harness.run {agentId}` | INTERNAL, root | `harness.agent.id`, `harness.session.id`, `harness.run.id`; `harness.parent_run.id` and `harness.instance.id` when the run has them; `harness.request.id` when the run belongs to a request (`requestId`); one of `harness.resumed_from.run_id`, `harness.branched_from.session_id` + `harness.branched_from.run_id`, or `harness.continued_from.run_id` when the run continues another (see [Links between runs](#links-between-runs)); at the end `harness.run.signal` |
 | `harness.branch {name}` | INTERNAL, under the fork's step span | `harness.branch.name`, `harness.branch.path`; at the end `harness.run.signal` |
 | `harness.step {stepName}` | INTERNAL, under its run or branch span | `harness.step.name`, `harness.step.outcome` (`ok` \| `error` \| `interrupt` \| `stopped`) |
 
@@ -99,20 +99,22 @@ of a run that continues another one gets a **span link** back to that run's root
 
 ```
 session S1
-  trace T1                    trace T2                        trace T3
-  harness.run (#1)  <--link--  harness.run (#2)  <--link--  harness.run (#3)
-  paused: $interrupt            paused: $interrupt            done
+  trace T1                    trace T2                        trace T3                  trace T5
+  harness.run (#1)  <--link--  harness.run (#2)  <--link--  harness.run (#3)  <--link--  harness.run (#4)
+  paused: $interrupt            paused: $interrupt            done                      next turn
+  (resumed_from)                (resumed_from)                                          (continued_from)
         ^
         |  store.branch(S1, run #1)
 session S2
   trace T4
-  harness.run (#1')  --link-->  #1
+  harness.run (#1')  --link-->  #1   (branched_from)
 ```
 
 | The run is | Link type (`harness.link.type`) | Root span attributes |
 |---|---|---|
 | the next run on a session that paused — on an interrupt, a stop, or an error no `onError` step handled (via `agent.resume()`, `run.resume()`, or `agent.run()` on that session) | `resumed_from` | `harness.resumed_from.run_id` |
 | the first run of a session made by `store.branch()` | `branched_from` | `harness.branched_from.session_id`, `harness.branched_from.run_id` |
+| a new turn (`agent.run()`) on a session whose last run completed | `continued_from` | `harness.continued_from.run_id` |
 
 The link points at the previous root span only — a third run links to the second, not the first.
 Fork branch spans never get a link. The linked context is marked remote.
@@ -120,7 +122,7 @@ Fork branch spans never get a link. The linked context is marked remote.
 **How it works.** Right after a run starts, core asks the observer's `carry` hook for a string map
 to keep. This observer returns the root span's context as W3C `traceparent` (and `tracestate` when
 there is one). Core saves it on the run's record (`StoredRun.carrier`) and hands it back as
-`RunContext.resumedFrom.carrier` (or `branchedFrom.carrier`) to the run that continues it. The
+`RunContext.resumedFrom.carrier` (or `branchedFrom.carrier`, `continuedFrom.carrier`) to the run that continues it. The
 format is written and read only by this package, so it does not depend on the propagator your app
 configures.
 
@@ -134,6 +136,10 @@ nor the `harness.branched_from.*` attributes.
 
 A run without a carrier is not skipped over: the next run gets no link rather than a link to an
 older run.
+
+**All segments of one request.** When `agent.run()` is given a `requestId`, every root span of that
+turn — the first run and each resume — has `harness.request.id`. Query it to find every trace of
+one request. It is not added to fork branch spans or to the `harness.run.duration` metric.
 
 ### One trace across a pause (recipe)
 

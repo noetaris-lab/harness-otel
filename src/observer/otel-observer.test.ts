@@ -522,6 +522,113 @@ describe('run links', () => {
     expect(options.attributes).not.toHaveProperty('harness.branched_from.run_id')
   })
 
+  it('links a new turn to the previous run and records the run it continues', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), continuedFrom: { runId: 'R1', carrier } })
+
+    const options = optionsOf(startSpan)
+    expect(options.links).toEqual([{ context: expect.objectContaining(remote), attributes: { 'harness.link.type': 'continued_from' } }])
+    expect(options.attributes['harness.continued_from.run_id']).toBe('R1')
+    expect(options.attributes).not.toHaveProperty('harness.resumed_from.run_id')
+    expect(options.attributes).not.toHaveProperty('harness.branched_from.session_id')
+    expect(options.attributes).not.toHaveProperty('harness.branched_from.run_id')
+  })
+
+  it.each([
+    { name: 'no carrier', ref: { runId: 'R1' } },
+    { name: 'a malformed carrier', ref: { runId: 'R1', carrier: { traceparent: 'garbage' } } },
+  ])('records the continued run but adds no link for $name', ({ ref }) => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    expect(() => observer.onRunStart!({ ...runCtx({ runId: 'R2' }), continuedFrom: ref })).not.toThrow()
+
+    const options = optionsOf(startSpan)
+    expect(options.attributes['harness.continued_from.run_id']).toBe('R1')
+    expect('links' in options).toBe(false)
+  })
+
+  it('records harness.request.id on the root span only when the run has a requestId', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R1' }), requestId: 'q1' })
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+
+    expect(optionsOf(startSpan, 0).attributes['harness.request.id']).toBe('q1')
+    expect(optionsOf(startSpan, 1).attributes).not.toHaveProperty('harness.request.id')
+  })
+
+  it.each([
+    { name: 'resumedFrom', ref: { resumedFrom: { runId: 'R1', carrier } }, attribute: 'harness.resumed_from.run_id' },
+    { name: 'continuedFrom', ref: { continuedFrom: { runId: 'R1', carrier } }, attribute: 'harness.continued_from.run_id' },
+  ])('records harness.request.id together with $name', ({ ref, attribute }) => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), requestId: 'q1', ...ref })
+
+    const options = optionsOf(startSpan)
+    expect(options.attributes['harness.request.id']).toBe('q1')
+    expect(options.attributes[attribute]).toBe('R1')
+  })
+
+  it('keeps the request id and the continued run out of harness.run.duration', () => {
+    const { tracer } = makeRecordingTracer()
+    const { meterProvider, histogram } = makeMeterProvider()
+    const observer = createOtelObserver(tracer, { meterProvider })
+    const ctx = { ...runCtx({ runId: 'R2' }), requestId: 'q1', continuedFrom: { runId: 'R1', carrier } }
+    observer.onRunStart!(ctx)
+
+    observer.onRunEnd!(ctx, { signal: 'done', durationMs: 1000 })
+
+    expect(histogram.record).toHaveBeenCalledWith(1, { 'harness.agent.id': 'agent-1', 'harness.run.signal': 'done' })
+  })
+
+  it('never gives a branch span a link, the continued run or the request id', () => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx({ runId: 'R2' }))
+    observer.onStepStart!(stepCtx({ runId: 'R2', stepName: 'fork' }))
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2', branchPath: ['a'] }), requestId: 'q1', continuedFrom: { runId: 'R1', carrier } })
+
+    const branchOptions = optionsOf(startSpan, 2)
+    expect(startSpan.mock.calls[2]![0]).toBe('harness.branch a')
+    expect('links' in branchOptions).toBe(false)
+    expect(branchOptions.attributes).not.toHaveProperty('harness.continued_from.run_id')
+    expect(branchOptions.attributes).not.toHaveProperty('harness.request.id')
+  })
+
+  it.each([
+    {
+      name: 'resumedFrom over continuedFrom',
+      refs: { resumedFrom: { runId: 'R1', carrier }, continuedFrom: { runId: 'R0', carrier } },
+      type: 'resumed_from',
+      kept: { 'harness.resumed_from.run_id': 'R1' },
+      dropped: ['harness.continued_from.run_id'],
+    },
+    {
+      name: 'branchedFrom over continuedFrom',
+      refs: { branchedFrom: { sessionId: 'S0', runId: 'R1', carrier }, continuedFrom: { runId: 'R0', carrier } },
+      type: 'branched_from',
+      kept: { 'harness.branched_from.session_id': 'S0', 'harness.branched_from.run_id': 'R1' },
+      dropped: ['harness.continued_from.run_id'],
+    },
+  ])('takes the link and the attributes from the same reference: $name', ({ refs, type, kept, dropped }) => {
+    const { tracer, startSpan } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+
+    observer.onRunStart!({ ...runCtx({ runId: 'R2' }), ...refs })
+
+    const options = optionsOf(startSpan)
+    expect(options.links).toEqual([{ context: expect.objectContaining(remote), attributes: { 'harness.link.type': type } }])
+    for (const [key, value] of Object.entries(kept)) expect(options.attributes[key]).toBe(value)
+    for (const key of dropped) expect(options.attributes).not.toHaveProperty(key)
+  })
+
   it('never links a branch span or gives it reference attributes', () => {
     const { tracer, startSpan } = makeRecordingTracer()
     const observer = createOtelObserver(tracer)

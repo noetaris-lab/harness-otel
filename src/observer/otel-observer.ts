@@ -1,6 +1,6 @@
 import type { Tracer, MeterProvider, Context, Attributes, Span, Link } from '@opentelemetry/api'
 import { SpanStatusCode, SpanKind, context, isSpanContextValid, trace } from '@opentelemetry/api'
-import type { Observer, RunContext, StepContext, StepSettledEvent, WrapScope } from '@noetaris/harness'
+import type { Observer, RunContext, RunRef, StepContext, StepSettledEvent, WrapScope } from '@noetaris/harness'
 import type { LineageInfo, OtelExtension, OtelExtensionHooks } from './extension.js'
 import { PACKAGE_VERSION } from './version.js'
 import { formatCarrier, parseCarrier } from './carrier.js'
@@ -73,12 +73,37 @@ function markError(span: Span, error: unknown): void {
   span.setAttribute('error.type', errorType(error))
 }
 
-/** The link from a run's root span to the run it continues or was branched from, when that run left a valid carrier. */
-function linkTo(ctx: RunContext): Link | undefined {
-  const ref = ctx.resumedFrom ?? ctx.branchedFrom
-  const sc = parseCarrier(ref?.carrier)
+/** The earlier run a run's root span refers to: its link type and the attributes that name it. */
+interface RunReference {
+  readonly carrier: RunRef['carrier']
+  readonly linkType: 'resumed_from' | 'branched_from' | 'continued_from'
+  readonly attributes: Attributes
+}
+
+/** The run's reference to an earlier run, if any. Core sends at most one; the first one wins. */
+function referenceOf(ctx: RunContext): RunReference | undefined {
+  if (ctx.resumedFrom !== undefined) {
+    return { carrier: ctx.resumedFrom.carrier, linkType: 'resumed_from', attributes: { 'harness.resumed_from.run_id': ctx.resumedFrom.runId } }
+  }
+  if (ctx.branchedFrom !== undefined) {
+    return {
+      carrier: ctx.branchedFrom.carrier,
+      linkType: 'branched_from',
+      attributes: { 'harness.branched_from.session_id': ctx.branchedFrom.sessionId, 'harness.branched_from.run_id': ctx.branchedFrom.runId },
+    }
+  }
+  if (ctx.continuedFrom !== undefined) {
+    return { carrier: ctx.continuedFrom.carrier, linkType: 'continued_from', attributes: { 'harness.continued_from.run_id': ctx.continuedFrom.runId } }
+  }
+  return undefined
+}
+
+/** The link from a run's root span to the run it refers to, when that run left a valid carrier. */
+function linkTo(ref: RunReference | undefined): Link | undefined {
+  if (ref === undefined) return undefined
+  const sc = parseCarrier(ref.carrier)
   if (sc === undefined) return undefined
-  return { context: sc, attributes: { 'harness.link.type': ctx.resumedFrom !== undefined ? 'resumed_from' : 'branched_from' } }
+  return { context: sc, attributes: { 'harness.link.type': ref.linkType } }
 }
 
 /**
@@ -122,8 +147,11 @@ type Faults = ReturnType<typeof faults>
  * context (as W3C `traceparent`/`tracestate`), which core stores on the run's record. The root span
  * of the run that resumes it gets a link back to it (`harness.link.type = resumed_from`) and
  * `harness.resumed_from.run_id`; a branched session's first run links to the run it was branched
- * from (`branched_from`) and gets `harness.branched_from.session_id` / `.run_id`. The attributes are
- * set even when the earlier run left no carrier; the link needs one.
+ * from (`branched_from`) and gets `harness.branched_from.session_id` / `.run_id`; a new turn on a
+ * session whose last run completed links to that run (`continued_from`) and gets
+ * `harness.continued_from.run_id`. The attributes are set even when the earlier run left no
+ * carrier; the link needs one. Every root span of a turn also gets `harness.request.id` when the
+ * turn has a `requestId`.
  *
  * **Metric** (requires `options.meterProvider`): `harness.run.duration` (histogram, `s`) per
  * top-level run, with `harness.agent.id` and `harness.run.signal`.
@@ -227,6 +255,7 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       }
 
       if (ctx.branchPath === undefined) {
+        const reference = referenceOf(ctx)
         let name = `harness.run ${ctx.agentId}`
         let attributes: Attributes = {
           ...options?.attributes,
@@ -235,11 +264,8 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
           'harness.run.id':     ctx.runId,
           ...(ctx.parentRunId !== undefined ? { 'harness.parent_run.id': ctx.parentRunId } : {}),
           ...(ctx.instanceId !== undefined ? { 'harness.instance.id': ctx.instanceId } : {}),
-          ...(ctx.resumedFrom !== undefined
-            ? { 'harness.resumed_from.run_id': ctx.resumedFrom.runId }
-            : ctx.branchedFrom !== undefined
-              ? { 'harness.branched_from.session_id': ctx.branchedFrom.sessionId, 'harness.branched_from.run_id': ctx.branchedFrom.runId }
-              : {}),
+          ...(ctx.requestId !== undefined ? { 'harness.request.id': ctx.requestId } : {}),
+          ...reference?.attributes,
         }
         for (const h of hooks) {
           const decoration = h.decorateRun === undefined ? undefined : f.attempt(() => h.decorateRun!(ctx))
@@ -247,7 +273,7 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
           if (decoration?.attributes !== undefined) attributes = { ...attributes, ...decoration.attributes }
         }
         const parentCtx = options?.parentContext ?? context.active()
-        const link = linkTo(ctx)
+        const link = linkTo(reference)
         addLineage(info, tracer.startSpan(name, { kind: SpanKind.INTERNAL, attributes, ...(link !== undefined ? { links: [link] } : {}) }, parentCtx), f)
         f.rethrow()
         return
