@@ -70,10 +70,24 @@ and isolates each observer so one that throws never starves the others or crashe
 |------|------|------------|
 | `harness.run {agentId}` | INTERNAL, root | `harness.agent.id`, `harness.session.id`, `harness.run.id`; `harness.parent_run.id` and `harness.instance.id` when the run has them; `harness.request.id` when the run belongs to a request (`requestId`); one of `harness.resumed_from.run_id`, `harness.branched_from.session_id` + `harness.branched_from.run_id`, or `harness.continued_from.run_id` when the run continues another (see [Links between runs](#links-between-runs)); at the end `harness.run.signal` |
 | `harness.branch {name}` | INTERNAL, under the fork's step span | `harness.branch.name`, `harness.branch.path`; at the end `harness.run.signal` |
-| `harness.step {stepName}` | INTERNAL, under its run or branch span | `harness.step.name`, `harness.step.outcome` (`ok` \| `error` \| `interrupt` \| `stopped`) |
+| `harness.step {stepName}` | INTERNAL, under its run or branch span | `harness.step.name`; at the end `harness.step.outcome` (`ok` \| `error` \| `interrupt` \| `stopped`), `harness.step.next.kind` (`step` \| `end` \| `pause` \| `throw`), `harness.step.next.name` when the next kind is `step`, and `harness.step.signal` when `route()` ran (see [Step routing](#step-routing)) |
 
 An extension can rename the root and add attributes to it (`genai()` names it
 `invoke_agent {agentId}`).
+
+### Step routing
+
+When a step settles, its span records where the run went next:
+
+| Attribute | Present | Value |
+|---|---|---|
+| `harness.step.signal` | when the step's `route()` ran and returned | the signal `route()` returned |
+| `harness.step.next.kind` | always | `step` — a route target, `.next()`, the implicit next step, the `onError` fallback, or the join after a fork; `end` — `.end()` (in a fork branch: the branch ended); `pause` — the run paused (interrupt, stop, unhandled error); `throw` — a graph error (e.g. a signal with no transition) rejects the run |
+| `harness.step.next.name` | when the next kind is `step` | the next step's name |
+
+A step without `route()` (implicit or `.next()`), a fork node, and a step that paused or failed before
+routing have no `harness.step.signal`; no stand-in value is set. The step's update and state are never
+recorded on a span.
 
 **Errors.** A step that settles with an error, and a run or branch that ends with one, get ERROR
 status (the message is `String(error)`) and `error.type`: the error's class name, or `_OTHER` when

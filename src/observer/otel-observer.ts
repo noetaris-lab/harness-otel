@@ -138,7 +138,10 @@ type Faults = ReturnType<typeof faults>
  * - `harness.run {agentId}` — root span, one per run segment (a resume is a new run). An
  *   extension can rename it and add attributes.
  * - `harness.branch {name}` — one per fork branch, under the fork step's span.
- * - `harness.step {stepName}` — one per step, under its run or branch span.
+ * - `harness.step {stepName}` — one per step, under its run or branch span. When the step settles it
+ *   gets `harness.step.outcome`, `harness.step.next.kind` (`step` | `end` | `pause` | `throw`),
+ *   `harness.step.next.name` when the next kind is `step`, and `harness.step.signal` when `route()`
+ *   ran. The step's update is never recorded.
  *
  * A step that settles with an error, and a run or branch that ends with one, get ERROR status and
  * `error.type`. An event that no extension claims is added to the step span (or run span) by name.
@@ -335,6 +338,9 @@ export function createOtelObserver(tracer: Tracer, options?: OtelObserverOptions
       const span = lineage.stepSpan
       lineage.stepSpan = undefined
       span.setAttribute('harness.step.outcome', event.outcome)
+      if (event.signal !== undefined) span.setAttribute('harness.step.signal', event.signal)
+      span.setAttribute('harness.step.next.kind', event.next.kind)
+      if (event.next.kind === 'step') span.setAttribute('harness.step.next.name', event.next.name)
       if (event.outcome === 'error') markError(span, event.error)
       span.end()
     },

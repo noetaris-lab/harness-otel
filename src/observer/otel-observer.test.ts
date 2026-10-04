@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { type Span, type SpanContext, type Context, type MeterProvider, type Attributes, SpanStatusCode, SpanKind, ROOT_CONTEXT, context, trace, createTraceState } from '@opentelemetry/api'
-import type { StepSettledEvent, WrapScope } from '@noetaris/harness'
+import { createAgent, createHarness, type StepSettledEvent, type WrapScope } from '@noetaris/harness'
 import { createOtelObserver } from './otel-observer.js'
 import type { LineageInfo, OtelExtension, OtelExtensionHooks } from './extension.js'
 import { PACKAGE_VERSION } from './version.js'
@@ -370,6 +370,153 @@ describe('step span', () => {
     observer.onStepStart!(stepCtx())
 
     expect(startSpan).not.toHaveBeenCalled()
+  })
+})
+
+// ---- Step span: signal and next ----
+
+// The attributes set on a span after it started (at settle), as one object.
+const stepAttrs = (span: Span): Record<string, unknown> =>
+  Object.fromEntries(vi.mocked(span.setAttribute).mock.calls)
+
+// Start a run and one step, settle it with the given event, and return that step's span.
+function settleOne(event: StepSettledEvent, stepName = 'step-1'): Span {
+  const { tracer, spanNamed } = makeRecordingTracer()
+  const observer = createOtelObserver(tracer)
+  observer.onRunStart!(runCtx())
+  observer.onStepStart!(stepCtx({ stepName }))
+  observer.onStepSettled!(stepCtx({ stepName }), event)
+  return spanNamed(`harness.step ${stepName}`)
+}
+
+describe('step span signal and next', () => {
+
+  it('a routed step records its signal and the next step', () => {
+    const span = settleOne(settled('ok', { signal: 'go', next: { kind: 'step', name: 'b' } }))
+
+    expect(stepAttrs(span)).toEqual({
+      'harness.step.outcome': 'ok',
+      'harness.step.signal': 'go',
+      'harness.step.next.kind': 'step',
+      'harness.step.next.name': 'b',
+    })
+  })
+
+  it('an .end() step records its signal and next kind end, with no next name', () => {
+    const span = settleOne(settled('ok', { signal: 'done', next: { kind: 'end' } }))
+
+    expect(stepAttrs(span)).toEqual({
+      'harness.step.outcome': 'ok',
+      'harness.step.signal': 'done',
+      'harness.step.next.kind': 'end',
+    })
+  })
+
+  it('a step with no route records no signal', () => {
+    const span = settleOne(settled('ok', { next: { kind: 'step', name: 'c' } }))
+
+    expect(stepAttrs(span)).toEqual({
+      'harness.step.outcome': 'ok',
+      'harness.step.next.kind': 'step',
+      'harness.step.next.name': 'c',
+    })
+  })
+
+  it('a paused step records next kind pause and nothing from the interrupt', () => {
+    const span = settleOne(settled('interrupt', { next: { kind: 'pause' }, interrupt: { interruptId: 'q1', prompt: 'secret?' } }))
+
+    expect(stepAttrs(span)).toEqual({
+      'harness.step.outcome': 'interrupt',
+      'harness.step.next.kind': 'pause',
+    })
+  })
+
+  it('a fork node records the join as next and nothing from its branches', () => {
+    const span = settleOne(settled('ok', {
+      next: { kind: 'step', name: 'merge' },
+      fork: { branches: [{ name: 'x', status: 'done', touchedKeys: ['xs'] }] },
+    }), 'fan')
+
+    expect(stepAttrs(span)).toEqual({
+      'harness.step.outcome': 'ok',
+      'harness.step.next.kind': 'step',
+      'harness.step.next.name': 'merge',
+    })
+  })
+
+  it('a step whose signal has no transition records the signal and next kind throw', () => {
+    const span = settleOne(settled('error', { signal: 'oops', error: new Error('x'), next: { kind: 'throw' } }))
+
+    const attrs = stepAttrs(span)
+    expect(attrs['harness.step.outcome']).toBe('error')
+    expect(attrs['harness.step.signal']).toBe('oops')
+    expect(attrs['harness.step.next.kind']).toBe('throw')
+    expect(attrs).not.toHaveProperty(['harness.step.next.name'])
+    expect(attrs['error.type']).toBe('Error')
+  })
+
+  it('never records the update', () => {
+    const span = settleOne(settled('ok', { update: { secret: 'pii' }, signal: 'go', next: { kind: 'step', name: 'b' } }))
+
+    const attrs = stepAttrs(span)
+    expect(Object.keys(attrs).sort()).toEqual([
+      'harness.step.next.kind', 'harness.step.next.name', 'harness.step.outcome', 'harness.step.signal',
+    ])
+    expect(Object.values(attrs)).not.toContain('pii')
+    expect(span.setAttributes).not.toHaveBeenCalled()
+  })
+
+  it("a branch step's next kind end is set on the branch's own step span", () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const observer = createOtelObserver(tracer)
+    observer.onRunStart!(runCtx())
+    observer.onStepStart!(stepCtx({ stepName: 'fan' }))
+    observer.onRunStart!(runCtx({ branchPath: ['x'] }))
+    observer.onStepStart!(stepCtx({ stepName: 'sx', branchPath: ['x'] }))
+
+    observer.onStepSettled!(stepCtx({ stepName: 'sx', branchPath: ['x'] }), settled('ok', { signal: 'done', next: { kind: 'end' } }))
+
+    expect(stepAttrs(spanNamed('harness.step sx'))).toEqual({
+      'harness.step.outcome': 'ok',
+      'harness.step.signal': 'done',
+      'harness.step.next.kind': 'end',
+    })
+    expect(stepAttrs(spanNamed('harness.step fan'))).toEqual({})
+  })
+})
+
+describe('step span signal and next with a real agent', () => {
+
+  it('sets signal and next from a real run', async () => {
+    const { tracer, spanNamed } = makeRecordingTracer()
+    const harness = createHarness<Record<string, never>>()({}).loop((l: any) => { // any: loop builder inferred per harness
+      l.start()
+        .step('prep', { run: async () => ({ prepared: true }) })
+        .fork('fan')
+        .branch('x', (br: any) => br.start() // any: branch builder
+          .step('sx', { run: async () => ({ xs: 1 }), route: () => 'done' })
+          .on('done').end())
+        .branch('y', (br: any) => br.start() // any: branch builder
+          .step('sy1', { run: async () => ({ ys: 1 }) })
+          .step('sy2', { run: async () => ({ ys: 2 }), route: () => 'done' })
+          .on('done').end())
+        .step('merge', { run: async () => ({ merged: true }), route: () => 'go' })
+        .on('go').to('fin')
+        .step('fin', { run: async () => ({}), route: () => 'done' })
+        .on('done').end()
+    })
+
+    await createAgent('otel-agent', harness, {}).run({}, { observer: createOtelObserver(tracer) })
+
+    const at = (step: string) => stepAttrs(spanNamed(`harness.step ${step}`))
+    expect(at('prep')).toEqual({ 'harness.step.outcome': 'ok', 'harness.step.next.kind': 'step', 'harness.step.next.name': 'fan' })
+    expect(at('sx')).toEqual({ 'harness.step.outcome': 'ok', 'harness.step.signal': 'done', 'harness.step.next.kind': 'end' })
+    expect(at('sy1')).toEqual({ 'harness.step.outcome': 'ok', 'harness.step.next.kind': 'step', 'harness.step.next.name': 'sy2' })
+    expect(at('fan')).toEqual({ 'harness.step.outcome': 'ok', 'harness.step.next.kind': 'step', 'harness.step.next.name': 'merge' })
+    expect(at('merge')).toEqual({
+      'harness.step.outcome': 'ok', 'harness.step.signal': 'go', 'harness.step.next.kind': 'step', 'harness.step.next.name': 'fin',
+    })
+    expect(at('fin')).toEqual({ 'harness.step.outcome': 'ok', 'harness.step.signal': 'done', 'harness.step.next.kind': 'end' })
   })
 })
 
