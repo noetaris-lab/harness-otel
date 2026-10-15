@@ -201,7 +201,7 @@ anything that reads `context.active()` sees it:
 
 So auto-instrumented libraries (an HTTP client, a database driver) nest under those spans,
 `trace.getActiveSpan()` returns them, and a logger that stamps `trace_id` and `span_id` from the
-active span correlates with the trace. The bridge only activates spans that are already open; it
+active span correlates with the trace ([Logs](#logs)). The bridge only activates spans that are already open; it
 never starts or ends one on this path.
 
 ### When you need a context manager
@@ -277,6 +277,90 @@ invoke_agent main
       └─ invoke_agent researcher      ← a sub agent called by the `delegate` tool
          └─ harness.step run
 ```
+
+### Logs
+
+The bridge does not ship a logger and does not touch your logs. It only makes a harness span
+active, so a log written from step code can carry that span's `trace_id` and `span_id`. Your
+backend then shows the log next to the span, and the trace next to the log.
+
+Two things are needed:
+
+1. A registered context manager (see [above](#when-you-need-a-context-manager)).
+2. A logger that reads the active span when it writes a record.
+
+For pino, winston or bunyan, the OpenTelemetry instrumentation does step 2 for you
+(`@opentelemetry/instrumentation-pino`, `-winston`, `-bunyan`). It adds `trace_id`, `span_id` and
+`trace_flags` to every record written while a span is active:
+
+```ts
+// telemetry.ts — load it before the app, e.g. `node --import ./telemetry.js app.js`
+import { NodeSDK } from '@opentelemetry/sdk-node'
+import { PinoInstrumentation } from '@opentelemetry/instrumentation-pino'
+
+new NodeSDK({ instrumentations: [new PinoInstrumentation()] }).start()
+```
+
+The instrumentation patches the logger module when it loads, so start the SDK before `pino` is
+imported.
+
+With any other logger, add the trace fields once, in the place every record passes through.
+Call sites stay plain `log.info(...)`:
+
+```ts
+import { trace } from '@opentelemetry/api'
+
+// The current span's ids, or nothing when no span is active.
+export function traceFields() {
+  const sc = trace.getActiveSpan()?.spanContext()
+  return sc === undefined ? {} : { trace_id: sc.traceId, span_id: sc.spanId, trace_flags: sc.traceFlags }
+}
+
+// Your own logger: every level goes through write(), so only write() reads the span.
+function write(level: string, msg: string, fields: Record<string, unknown> = {}) {
+  console.log(JSON.stringify({ level, msg, time: Date.now(), ...fields, ...traceFields() }))
+}
+
+export const log = {
+  info:  (msg: string, fields?: Record<string, unknown>) => write('info', msg, fields),
+  error: (msg: string, fields?: Record<string, unknown>) => write('error', msg, fields),
+}
+```
+
+```ts
+run: async (state, ctx) => {
+  log.info('searching', { query: state.query })            // → span harness.step search
+  const outputs = await Promise.all(
+    toolCalls.map(call => runTool(ctx, call, async () => {
+      log.info('tool start', { tool: call.name })           // → span execute_tool {name} (with genai())
+      return toolImpls[call.name](call.input)
+    })),
+  )
+  return { outputs }
+},
+```
+
+The span is read when the record is written, not when the logger is created, so one logger
+instance serves every run, step and tool. Most loggers have a hook for this without an
+instrumentation package, for example pino's `mixin` option or a winston `format`:
+
+```ts
+const log = pino({ mixin: traceFields })
+```
+
+Which span a log record points to depends on where it is written:
+
+| Log written in | Span on the record |
+|---|---|
+| a step's `run`, across `await`s | `harness.step {stepName}` |
+| `runTool(...)` / `ctx.within('tool.call', ...)`, with `genai()` | `execute_tool {toolName}` |
+| the same, without `genai()` | `harness.step {stepName}` |
+| a sub agent's step | that sub agent's `harness.step {stepName}` (same trace) |
+| `route()`, an observer hook, or code outside a run | no harness span; only what was active around `agent.run()` |
+
+Each run is its own trace (see [Limitations](#limitations)), so logs from a run and from the run
+that resumes it carry different `trace_id`s. Add `ctx.sessionId` to your records to find all logs
+of one session.
 
 ## API
 
