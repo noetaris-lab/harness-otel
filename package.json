@@ -1,6 +1,7 @@
 {
   "name": "@noetaris/harness-otel",
   "version": "0.10.0",
+  "license": "MIT",
   "description": "OpenTelemetry observer bridge for @noetaris/harness",
   "type": "module",
   "repository": {
